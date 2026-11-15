@@ -1,0 +1,415 @@
+use std::fs::File;
+use std::path::Path;
+
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+
+use crate::error::{Error, Result};
+use crate::protocol::{Command, Response};
+use crate::queue::{PlaybackState, Queue};
+
+/// Abstraction over audio output so the engine can be tested without hardware.
+pub trait AudioBackend: Send {
+    fn play_file(&mut self, path: &Path) -> Result<()>;
+    fn stop(&mut self);
+    fn pause(&mut self);
+    fn resume(&mut self);
+    fn set_volume(&mut self, volume: u8);
+    fn is_finished(&self) -> bool;
+}
+
+/// Default audio backend powered by `rodio`.
+pub struct RodioBackend {
+    _sink_handle: MixerDeviceSink,
+    player: Player,
+}
+
+impl RodioBackend {
+    /// Opens the default system audio output device.
+    pub fn open_default() -> Result<Self> {
+        let mut sink_handle = DeviceSinkBuilder::open_default_sink()
+            .map_err(|e| Error::Audio(format!("failed to open default audio device: {e}")))?;
+        // Keep the audio stream alive for the lifetime of the backend.
+        sink_handle.log_on_drop(false);
+        let player = Player::connect_new(sink_handle.mixer());
+        player.set_volume(f32::from(Queue::DEFAULT_VOLUME) / 100.0);
+        Ok(Self {
+            _sink_handle: sink_handle,
+            player,
+        })
+    }
+}
+
+impl AudioBackend for RodioBackend {
+    fn play_file(&mut self, path: &Path) -> Result<()> {
+        let file = File::open(path).map_err(|e| {
+            Error::Audio(format!("cannot open '{}': {e}", path.display()))
+        })?;
+        let source = Decoder::try_from(file).map_err(|e| {
+            Error::Audio(format!("cannot decode '{}': {e}", path.display()))
+        })?;
+
+        self.player.stop();
+        self.player.append(source);
+        self.player.play();
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.player.stop();
+    }
+
+    fn pause(&mut self) {
+        self.player.pause();
+    }
+
+    fn resume(&mut self) {
+        self.player.play();
+    }
+
+    fn set_volume(&mut self, volume: u8) {
+        let clamped = volume.min(Queue::MAX_VOLUME);
+        self.player.set_volume(f32::from(clamped) / 100.0);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.player.empty()
+    }
+}
+
+/// Core playback engine combining the queue state machine and an audio backend.
+pub struct PlayerEngine<B: AudioBackend> {
+    queue: Queue,
+    backend: B,
+}
+
+impl<B: AudioBackend> PlayerEngine<B> {
+    pub fn new(mut backend: B) -> Self {
+        let queue = Queue::new();
+        backend.set_volume(queue.volume());
+        Self { queue, backend }
+    }
+
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// Starts playback at `index`, or resumes/starts from the current track if `None`.
+    pub fn play(&mut self, index: Option<usize>) -> Result<()> {
+        if self.queue.is_empty() {
+            return Err(Error::QueueEmpty);
+        }
+
+        if index.is_none() && self.queue.state() == PlaybackState::Paused {
+            return self.resume();
+        }
+
+        let target = match index {
+            Some(idx) => idx,
+            None => self.queue.current_index().unwrap_or(0),
+        };
+
+        let path = self.queue.select(target)?.clone();
+        self.backend.play_file(&path)?;
+        self.backend.set_volume(self.queue.volume());
+        self.queue.set_state(PlaybackState::Playing);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        self.backend.stop();
+        self.queue.set_state(PlaybackState::Stopped);
+    }
+
+    pub fn pause(&mut self) {
+        if self.queue.state() == PlaybackState::Playing {
+            self.backend.pause();
+            self.queue.set_state(PlaybackState::Paused);
+        }
+    }
+
+    pub fn resume(&mut self) -> Result<()> {
+        match self.queue.state() {
+            PlaybackState::Paused => {
+                self.backend.resume();
+                self.queue.set_state(PlaybackState::Playing);
+                Ok(())
+            }
+            PlaybackState::Playing => Ok(()),
+            PlaybackState::Stopped => self.play(self.queue.current_index()),
+        }
+    }
+
+    pub fn next_track(&mut self) -> Result<()> {
+        match self.queue.advance_next()? {
+            Some(idx) => self.play(Some(idx)),
+            None => {
+                self.backend.stop();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn prev_track(&mut self) -> Result<()> {
+        let idx = self.queue.move_prev()?;
+        self.play(Some(idx))
+    }
+
+    /// Advances to the next track automatically when the current track finishes.
+    pub fn tick(&mut self) {
+        if self.queue.state() == PlaybackState::Playing
+            && self.backend.is_finished()
+            && self.next_track().is_err()
+        {
+            self.stop();
+        }
+    }
+
+    /// Executes a protocol command and returns a protocol response.
+    pub fn execute(&mut self, cmd: Command) -> Response {
+        match self.execute_inner(cmd) {
+            Ok(resp) => resp,
+            Err(err) => Response::err(err.to_string()),
+        }
+    }
+
+    fn execute_inner(&mut self, cmd: Command) -> Result<Response> {
+        match cmd {
+            Command::Play(idx) => {
+                self.play(idx)?;
+                Ok(Response::ok_msg(self.now_playing_summary()))
+            }
+            Command::Stop => {
+                self.stop();
+                Ok(Response::ok_msg("stopped"))
+            }
+            Command::Pause => {
+                self.pause();
+                Ok(Response::ok_msg("paused"))
+            }
+            Command::Resume => {
+                self.resume()?;
+                Ok(Response::ok_msg(self.now_playing_summary()))
+            }
+            Command::NextTrack => {
+                self.next_track()?;
+                Ok(Response::ok_msg(self.now_playing_summary()))
+            }
+            Command::PrevTrack => {
+                self.prev_track()?;
+                Ok(Response::ok_msg(self.now_playing_summary()))
+            }
+            Command::VolumeUp(step) => {
+                let vol = self.queue.volume_up(step);
+                self.backend.set_volume(vol);
+                Ok(Response::ok_msg(format!("volume: {vol}%")))
+            }
+            Command::VolumeDown(step) => {
+                let vol = self.queue.volume_down(step);
+                self.backend.set_volume(vol);
+                Ok(Response::ok_msg(format!("volume: {vol}%")))
+            }
+            Command::SetVolume(v) => {
+                let vol = self.queue.set_volume(v);
+                self.backend.set_volume(vol);
+                Ok(Response::ok_msg(format!("volume: {vol}%")))
+            }
+            Command::Add(path) => {
+                let idx = self.queue.add(path.clone());
+                Ok(Response::ok_msg(format!("added [{idx}] {}", path.display())))
+            }
+            Command::Insert { index, path } => {
+                self.queue.insert(index, path.clone())?;
+                Ok(Response::ok_msg(format!(
+                    "inserted [{index}] {}",
+                    path.display()
+                )))
+            }
+            Command::Remove(index) => {
+                let outcome = self.queue.remove(index)?;
+                if outcome.was_current {
+                    self.backend.stop();
+                }
+                Ok(Response::ok_msg(format!(
+                    "removed [{index}] {}",
+                    outcome.removed_path.display()
+                )))
+            }
+            Command::Clear => {
+                self.backend.stop();
+                self.queue.clear();
+                Ok(Response::ok_msg("queue cleared"))
+            }
+            Command::Shuffle => {
+                self.queue.shuffle();
+                Ok(Response::ok_msg("queue shuffled"))
+            }
+            Command::List => {
+                let cur = self.queue.current_index();
+                let lines = self
+                    .queue
+                    .tracks()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let marker = if cur == Some(i) { ">" } else { " " };
+                        format!("{marker} [{i}] {}", p.display())
+                    })
+                    .collect();
+                Ok(Response::ok_lines(lines))
+            }
+            Command::Status => {
+                let track = self
+                    .queue
+                    .current_track()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".into());
+                let idx = self
+                    .queue
+                    .current_index()
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "-".into());
+                Ok(Response::ok_lines(vec![
+                    format!("state: {}", self.queue.state().as_str()),
+                    format!("volume: {}%", self.queue.volume()),
+                    format!("index: {idx}/{}", self.queue.len()),
+                    format!("track: {track}"),
+                ]))
+            }
+            Command::Ping => Ok(Response::ok_msg("pong")),
+            Command::Shutdown => Ok(Response::ok_msg("shutting down")),
+        }
+    }
+
+    fn now_playing_summary(&self) -> String {
+        match (self.queue.current_index(), self.queue.current_track()) {
+            (Some(idx), Some(path)) => {
+                format!("{} [{idx}] {}", self.queue.state().as_str(), path.display())
+            }
+            _ => self.queue.state().as_str().to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct MockBackend {
+        played: Vec<PathBuf>,
+        stopped: usize,
+        paused: usize,
+        resumed: usize,
+        volume: u8,
+        finished: bool,
+    }
+
+    impl AudioBackend for MockBackend {
+        fn play_file(&mut self, path: &Path) -> Result<()> {
+            self.played.push(path.to_path_buf());
+            self.finished = false;
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped += 1;
+            self.finished = true;
+        }
+
+        fn pause(&mut self) {
+            self.paused += 1;
+        }
+
+        fn resume(&mut self) {
+            self.resumed += 1;
+        }
+
+        fn set_volume(&mut self, volume: u8) {
+            self.volume = volume;
+        }
+
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    #[test]
+    fn engine_playback_lifecycle() {
+        let mut engine = PlayerEngine::new(MockBackend::default());
+        assert!(matches!(
+            engine.execute(Command::Play(None)),
+            Response::Err(_)
+        ));
+
+        engine.execute(Command::Add(PathBuf::from("/a.mp3")));
+        engine.execute(Command::Add(PathBuf::from("/b.mp3")));
+
+        assert!(matches!(
+            engine.execute(Command::Play(None)),
+            Response::Ok(_)
+        ));
+        assert_eq!(engine.queue().state(), PlaybackState::Playing);
+        assert_eq!(engine.backend.played, vec![PathBuf::from("/a.mp3")]);
+
+        engine.execute(Command::Pause);
+        assert_eq!(engine.queue().state(), PlaybackState::Paused);
+        assert_eq!(engine.backend.paused, 1);
+
+        engine.execute(Command::Resume);
+        assert_eq!(engine.queue().state(), PlaybackState::Playing);
+        assert_eq!(engine.backend.resumed, 1);
+
+        engine.execute(Command::NextTrack);
+        assert_eq!(engine.queue().current_index(), Some(1));
+        assert_eq!(
+            engine.backend.played,
+            vec![PathBuf::from("/a.mp3"), PathBuf::from("/b.mp3")]
+        );
+
+        engine.execute(Command::PrevTrack);
+        assert_eq!(engine.queue().current_index(), Some(0));
+
+        engine.execute(Command::VolumeUp(10));
+        assert_eq!(engine.queue().volume(), 90);
+        assert_eq!(engine.backend.volume, 90);
+
+        engine.execute(Command::VolumeDown(25));
+        assert_eq!(engine.queue().volume(), 65);
+        assert_eq!(engine.backend.volume, 65);
+
+        engine.execute(Command::Stop);
+        assert_eq!(engine.queue().state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn engine_auto_advances_on_tick() {
+        let mut engine = PlayerEngine::new(MockBackend::default());
+        engine.execute(Command::Add(PathBuf::from("/1.flac")));
+        engine.execute(Command::Add(PathBuf::from("/2.flac")));
+        engine.execute(Command::Play(Some(0)));
+
+        engine.backend.finished = true;
+        engine.tick();
+        assert_eq!(engine.queue().current_index(), Some(1));
+        assert_eq!(engine.queue().state(), PlaybackState::Playing);
+
+        engine.backend.finished = true;
+        engine.tick();
+        assert_eq!(engine.queue().current_index(), None);
+        assert_eq!(engine.queue().state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn removing_current_track_stops_backend() {
+        let mut engine = PlayerEngine::new(MockBackend::default());
+        engine.execute(Command::Add(PathBuf::from("/1.mp3")));
+        engine.execute(Command::Play(Some(0)));
+
+        engine.execute(Command::Remove(0));
+        assert_eq!(engine.backend.stopped, 1);
+        assert_eq!(engine.queue().state(), PlaybackState::Stopped);
+        assert!(engine.queue().is_empty());
+    }
+}
