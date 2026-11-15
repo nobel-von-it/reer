@@ -6,6 +6,7 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 use crate::error::{Error, Result};
 use crate::protocol::{Command, Response};
 use crate::queue::{PlaybackState, Queue};
+use crate::waybar::StatusSnapshot;
 
 /// Abstraction over audio output so the engine can be tested without hardware.
 pub trait AudioBackend: Send {
@@ -139,6 +140,30 @@ impl<B: AudioBackend> PlayerEngine<B> {
         }
     }
 
+    pub fn toggle(&mut self) -> Result<()> {
+        match self.queue.state() {
+            PlaybackState::Playing => {
+                self.pause();
+                Ok(())
+            }
+            PlaybackState::Paused => self.resume(),
+            PlaybackState::Stopped => self.play(None),
+        }
+    }
+
+    pub fn snapshot(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            state: self.queue.state(),
+            volume: self.queue.volume(),
+            index: self.queue.current_index(),
+            total: self.queue.len(),
+            track: self
+                .queue
+                .current_track()
+                .map(|p| p.display().to_string()),
+        }
+    }
+
     pub fn next_track(&mut self) -> Result<()> {
         match self.queue.advance_next()? {
             Some(idx) => self.play(Some(idx)),
@@ -155,13 +180,15 @@ impl<B: AudioBackend> PlayerEngine<B> {
     }
 
     /// Advances to the next track automatically when the current track finishes.
-    pub fn tick(&mut self) {
-        if self.queue.state() == PlaybackState::Playing
-            && self.backend.is_finished()
-            && self.next_track().is_err()
-        {
-            self.stop();
+    /// Returns `true` if playback state or track changed.
+    pub fn tick(&mut self) -> bool {
+        if self.queue.state() == PlaybackState::Playing && self.backend.is_finished() {
+            if self.next_track().is_err() {
+                self.stop();
+            }
+            return true;
         }
+        false
     }
 
     /// Executes a protocol command and returns a protocol response.
@@ -188,6 +215,10 @@ impl<B: AudioBackend> PlayerEngine<B> {
             }
             Command::Resume => {
                 self.resume()?;
+                Ok(Response::ok_msg(self.now_playing_summary()))
+            }
+            Command::Toggle => {
+                self.toggle()?;
                 Ok(Response::ok_msg(self.now_playing_summary()))
             }
             Command::NextTrack => {
@@ -293,6 +324,7 @@ impl<B: AudioBackend> PlayerEngine<B> {
                     format!("track: {track}"),
                 ]))
             }
+            Command::Subscribe => Ok(Response::ok()),
             Command::Ping => Ok(Response::ok_msg("pong")),
             Command::Shutdown => Ok(Response::ok_msg("shutting down")),
         }

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use crate::daemon;
 use crate::error::{Error, Result};
 use crate::protocol::{Command, DEFAULT_VOLUME_STEP};
+use crate::waybar;
 
 /// Parsed CLI action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +12,12 @@ pub enum Action {
     Help,
     Daemon { socket: PathBuf },
     Send { socket: PathBuf, command: Command },
+    Waybar {
+        socket: PathBuf,
+        once: bool,
+        max_len: usize,
+        print_config: bool,
+    },
 }
 
 pub fn help_text() -> &'static str {
@@ -26,6 +33,7 @@ COMMANDS:
     stop                   Stop playback
     pause                  Pause playback
     resume                 Resume playback
+    toggle                 Toggle between play and pause
     next-track             Play next track in queue (alias: next)
     prev-track             Play previous track in queue (alias: prev)
     vol+ [STEP]            Increase volume (default step: 5)
@@ -38,6 +46,7 @@ COMMANDS:
     shuffle                Shuffle the queue
     list                   List tracks in the queue
     status                 Show current playback status
+    waybar [OPTIONS]       Stream JSON status for Waybar (--once, --max-len N, --print-config)
     ping                   Check if daemon is alive
     shutdown               Stop the running daemon
     help                   Show this help message
@@ -85,6 +94,7 @@ where
             }
             Ok(Action::Daemon { socket })
         }
+        "waybar" => parse_waybar_args(socket, &rest),
         _ => {
             let command = parse_client_command(&cmd, &rest)?;
             Ok(Action::Send { socket, command })
@@ -102,6 +112,7 @@ fn parse_client_command(cmd: &str, args: &[String]) -> Result<Command> {
         "stop" => no_args(args, Command::Stop),
         "pause" => no_args(args, Command::Pause),
         "resume" => no_args(args, Command::Resume),
+        "toggle" => no_args(args, Command::Toggle),
         "next-track" | "next" => no_args(args, Command::NextTrack),
         "prev-track" | "prev" => no_args(args, Command::PrevTrack),
         "vol+" => match args {
@@ -141,6 +152,40 @@ fn parse_client_command(cmd: &str, args: &[String]) -> Result<Command> {
         "shutdown" => no_args(args, Command::Shutdown),
         other => Err(Error::InvalidCommand(other.to_string())),
     }
+}
+
+fn parse_waybar_args(socket: PathBuf, args: &[String]) -> Result<Action> {
+    let mut once = false;
+    let mut max_len = waybar::DEFAULT_MAX_LEN;
+    let mut print_config = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--once" => once = true,
+            "--print-config" => print_config = true,
+            "--max-len" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidArgument("missing value after --max-len".into()))?;
+                max_len = parse_usize(val, "max-len")?;
+            }
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown waybar option: {other}"
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Action::Waybar {
+        socket,
+        once,
+        max_len,
+        print_config,
+    })
 }
 
 fn no_args(args: &[String], cmd: Command) -> Result<Command> {

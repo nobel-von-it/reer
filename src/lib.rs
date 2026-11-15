@@ -14,5 +14,6 @@ pub mod error;
 pub mod player;
 pub mod protocol;
 pub mod queue;
+pub mod waybar;
 
 pub use error::{Error, Result};

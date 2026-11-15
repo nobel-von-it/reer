@@ -191,3 +191,49 @@ fn full_daemon_client_workflow() {
     assert_eq!(recorded.paused, 1);
     assert_eq!(recorded.resumed, 1);
 }
+
+#[test]
+fn waybar_subscribe_receives_live_events() {
+    use reer::queue::PlaybackState;
+    use reer::waybar::StatusSnapshot;
+
+    let socket = temp_socket_path();
+    let socket_srv = socket.clone();
+    let state = Arc::new(Mutex::new(SharedMockState::default()));
+    let backend = MockBackend { state };
+
+    let server = thread::spawn(move || daemon::run_with_backend(&socket_srv, backend));
+    wait_for_daemon(&socket);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let socket_sub = socket.clone();
+    let sub_thread = thread::spawn(move || {
+        client::subscribe(&socket_sub, |line| {
+            if let Some(snap) = StatusSnapshot::from_wire(line) {
+                let _ = tx.send(snap);
+            }
+        })
+    });
+
+    // Initial snapshot
+    let init = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(init.state, PlaybackState::Stopped);
+    assert_eq!(init.total, 0);
+
+    client::send_command(&socket, &Command::Add(PathBuf::from("/music/one.mp3"))).unwrap();
+    let after_add = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(after_add.total, 1);
+
+    client::send_command(&socket, &Command::Toggle).unwrap();
+    let after_play = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(after_play.state, PlaybackState::Playing);
+    assert_eq!(after_play.track.as_deref(), Some("/music/one.mp3"));
+
+    client::send_command(&socket, &Command::Toggle).unwrap();
+    let after_pause = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(after_pause.state, PlaybackState::Paused);
+
+    client::send_command(&socket, &Command::Shutdown).unwrap();
+    sub_thread.join().unwrap().unwrap();
+    server.join().unwrap().unwrap();
+}

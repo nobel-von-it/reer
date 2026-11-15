@@ -47,13 +47,22 @@ pub fn run_with_backend<B: AudioBackend + 'static>(
 
     let running = Arc::new(AtomicBool::new(true));
     let engine = Arc::new(Mutex::new(PlayerEngine::new(backend)));
+    let subscribers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
 
     let watcher_running = Arc::clone(&running);
     let watcher_engine = Arc::clone(&engine);
+    let watcher_subs = Arc::clone(&subscribers);
     let watcher = thread::spawn(move || {
         while watcher_running.load(Ordering::Relaxed) {
-            if let Ok(mut guard) = watcher_engine.lock() {
-                guard.tick();
+            let changed_snapshot = watcher_engine.lock().ok().and_then(|mut guard| {
+                if guard.tick() {
+                    Some(guard.snapshot().to_wire())
+                } else {
+                    None
+                }
+            });
+            if let Some(line) = changed_snapshot {
+                broadcast_line(&watcher_subs, &line);
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -62,7 +71,7 @@ pub fn run_with_backend<B: AudioBackend + 'static>(
     while running.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                if let Err(err) = handle_client(stream, &engine, &running) {
+                if let Err(err) = handle_client(stream, &engine, &subscribers, &running) {
                     eprintln!("reer daemon client error: {err}");
                 }
             }
@@ -106,6 +115,7 @@ fn prepare_socket_path(socket_path: &Path) -> Result<()> {
 fn handle_client<B: AudioBackend>(
     mut stream: UnixStream,
     engine: &Arc<Mutex<PlayerEngine<B>>>,
+    subscribers: &Arc<Mutex<Vec<UnixStream>>>,
     running: &Arc<AtomicBool>,
 ) -> Result<()> {
     stream.set_nonblocking(false)?;
@@ -116,22 +126,65 @@ fn handle_client<B: AudioBackend>(
         return Ok(());
     }
 
-    let response = match Command::parse(&line) {
+    match Command::parse(&line) {
+        Ok(Command::Subscribe) => {
+            let initial = match engine.lock() {
+                Ok(guard) => guard.snapshot().to_wire(),
+                Err(_) => {
+                    let err = Response::err("internal engine lock poisoned");
+                    stream.write_all(err.to_wire().as_bytes())?;
+                    stream.flush()?;
+                    return Ok(());
+                }
+            };
+            stream.write_all(format!("OK\n{initial}\n").as_bytes())?;
+            stream.flush()?;
+            if let Ok(mut subs) = subscribers.lock() {
+                subs.push(stream);
+            }
+            return Ok(());
+        }
         Ok(cmd) => {
             let is_shutdown = matches!(cmd, Command::Shutdown);
-            let resp = match engine.lock() {
-                Ok(mut guard) => guard.execute(cmd),
-                Err(_) => Response::err("internal engine lock poisoned"),
+            let is_mutating = cmd.is_mutating();
+            let (resp, snapshot) = match engine.lock() {
+                Ok(mut guard) => {
+                    let resp = guard.execute(cmd);
+                    let snap = if is_mutating && matches!(resp, Response::Ok(_)) {
+                        Some(guard.snapshot().to_wire())
+                    } else {
+                        None
+                    };
+                    (resp, snap)
+                }
+                Err(_) => (Response::err("internal engine lock poisoned"), None),
             };
+            stream.write_all(resp.to_wire().as_bytes())?;
+            stream.flush()?;
             if is_shutdown {
                 running.store(false, Ordering::SeqCst);
+                if let Ok(mut subs) = subscribers.lock() {
+                    subs.clear();
+                }
+            } else if let Some(snap_line) = snapshot {
+                broadcast_line(subscribers, &snap_line);
             }
-            resp
         }
-        Err(err) => Response::err(err.to_string()),
-    };
+        Err(err) => {
+            let resp = Response::err(err.to_string());
+            stream.write_all(resp.to_wire().as_bytes())?;
+            stream.flush()?;
+        }
+    }
 
-    stream.write_all(response.to_wire().as_bytes())?;
-    stream.flush()?;
     Ok(())
+}
+
+fn broadcast_line(subscribers: &Arc<Mutex<Vec<UnixStream>>>, line: &str) {
+    let payload = format!("{line}\n");
+    if let Ok(mut subs) = subscribers.lock() {
+        subs.retain_mut(|stream| {
+            stream.write_all(payload.as_bytes()).is_ok() && stream.flush().is_ok()
+        });
+    }
 }

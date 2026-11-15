@@ -12,6 +12,7 @@ pub enum Command {
     Stop,
     Pause,
     Resume,
+    Toggle,
     NextTrack,
     PrevTrack,
     VolumeUp(u8),
@@ -24,6 +25,7 @@ pub enum Command {
     Shuffle,
     List,
     Status,
+    Subscribe,
     Ping,
     Shutdown,
 }
@@ -52,6 +54,7 @@ impl Command {
             "stop" => ensure_no_args(rest, Self::Stop),
             "pause" => ensure_no_args(rest, Self::Pause),
             "resume" => ensure_no_args(rest, Self::Resume),
+            "toggle" => ensure_no_args(rest, Self::Toggle),
             "next-track" | "next" => ensure_no_args(rest, Self::NextTrack),
             "prev-track" | "prev" => ensure_no_args(rest, Self::PrevTrack),
             "vol+" => {
@@ -108,6 +111,7 @@ impl Command {
             "shuffle" => ensure_no_args(rest, Self::Shuffle),
             "list" => ensure_no_args(rest, Self::List),
             "status" => ensure_no_args(rest, Self::Status),
+            "subscribe" => ensure_no_args(rest, Self::Subscribe),
             "ping" => ensure_no_args(rest, Self::Ping),
             "shutdown" => ensure_no_args(rest, Self::Shutdown),
             other => Err(Error::InvalidCommand(other.to_string())),
@@ -122,6 +126,7 @@ impl Command {
             Self::Stop => "stop".into(),
             Self::Pause => "pause".into(),
             Self::Resume => "resume".into(),
+            Self::Toggle => "toggle".into(),
             Self::NextTrack => "next-track".into(),
             Self::PrevTrack => "prev-track".into(),
             Self::VolumeUp(step) => format!("vol+ {step}"),
@@ -134,9 +139,15 @@ impl Command {
             Self::Shuffle => "shuffle".into(),
             Self::List => "list".into(),
             Self::Status => "status".into(),
+            Self::Subscribe => "subscribe".into(),
             Self::Ping => "ping".into(),
             Self::Shutdown => "shutdown".into(),
         }
+    }
+
+    /// Returns `true` if this command may change playback or queue state.
+    pub fn is_mutating(&self) -> bool {
+        !matches!(self, Self::List | Self::Status | Self::Subscribe | Self::Ping)
     }
 }
 

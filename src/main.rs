@@ -5,6 +5,7 @@ use reer::cli::{self, Action};
 use reer::client;
 use reer::daemon;
 use reer::protocol::Response;
+use reer::waybar;
 
 fn main() {
     if let Err(err) = run() {
@@ -35,5 +36,20 @@ fn run() -> reer::Result<()> {
                 process::exit(1);
             }
         },
+        Action::Waybar {
+            socket,
+            once,
+            max_len,
+            print_config,
+        } => {
+            if print_config {
+                print!("{}", waybar::config_snippet());
+            } else if once {
+                waybar::run_once(&socket, max_len)?;
+            } else {
+                waybar::run_stream(&socket, max_len)?;
+            }
+            Ok(())
+        }
     }
 }
