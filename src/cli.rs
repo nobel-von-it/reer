@@ -31,7 +31,7 @@ COMMANDS:
     vol+ [STEP]            Increase volume (default step: 5)
     vol- [STEP]            Decrease volume (default step: 5)
     vol <0..100>           Set volume to exact percentage
-    add <PATH>             Append track to queue
+    add <PATH>             Append track or directory of tracks to queue
     insert <INDEX> <PATH>  Insert track at INDEX (0-based)
     rm <INDEX>             Remove track at INDEX (0-based)
     clear                  Clear the queue

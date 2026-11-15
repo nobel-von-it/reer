@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::path::Path;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
@@ -214,8 +214,26 @@ impl<B: AudioBackend> PlayerEngine<B> {
                 Ok(Response::ok_msg(format!("volume: {vol}%")))
             }
             Command::Add(path) => {
-                let idx = self.queue.add(path.clone());
-                Ok(Response::ok_msg(format!("added [{idx}] {}", path.display())))
+                if path.is_dir() {
+                    let files = collect_audio_files(&path)?;
+                    if files.is_empty() {
+                        return Err(Error::InvalidArgument(format!(
+                            "no supported audio files found in '{}'",
+                            path.display()
+                        )));
+                    }
+                    let count = files.len();
+                    for file in files {
+                        self.queue.add(file);
+                    }
+                    Ok(Response::ok_msg(format!(
+                        "added {count} track(s) from {}",
+                        path.display()
+                    )))
+                } else {
+                    let idx = self.queue.add(path.clone());
+                    Ok(Response::ok_msg(format!("added [{idx}] {}", path.display())))
+                }
             }
             Command::Insert { index, path } => {
                 self.queue.insert(index, path.clone())?;
@@ -288,6 +306,44 @@ impl<B: AudioBackend> PlayerEngine<B> {
             _ => self.queue.state().as_str().to_string(),
         }
     }
+}
+
+const SUPPORTED_AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "opus", "aac", "m4a", "mp4", "aiff", "aif",
+];
+
+/// Returns `true` if `path` has a supported audio file extension (case-insensitive).
+pub fn is_supported_audio_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            SUPPORTED_AUDIO_EXTENSIONS.contains(&lower.as_str())
+        })
+}
+
+/// Recursively collects supported audio files in `dir`, sorted by path.
+pub fn collect_audio_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    collect_dir_recursive(dir, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_dir_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_dir_recursive(&path, out)?;
+        } else if (file_type.is_file() || (file_type.is_symlink() && path.is_file()))
+            && is_supported_audio_file(&path)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -411,5 +467,45 @@ mod tests {
         assert_eq!(engine.backend.stopped, 1);
         assert_eq!(engine.queue().state(), PlaybackState::Stopped);
         assert!(engine.queue().is_empty());
+    }
+
+    #[test]
+    fn add_directory_recursively_collects_supported_audio_sorted() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("reer-dir-test-{}-{nanos}", std::process::id()));
+        let sub = root.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+
+        let f_mp3 = root.join("01_song.MP3");
+        let f_wav = root.join("02_track.wav");
+        let f_txt = root.join("cover.txt");
+        let f_flac = sub.join("03_album.flac");
+        let f_opus = sub.join("04_voice.opus");
+        for f in [&f_mp3, &f_wav, &f_txt, &f_flac, &f_opus] {
+            fs::write(f, b"dummy").unwrap();
+        }
+
+        let mut engine = PlayerEngine::new(MockBackend::default());
+        let resp = engine.execute(Command::Add(root.clone()));
+        assert_eq!(
+            resp,
+            Response::ok_msg(format!("added 4 track(s) from {}", root.display()))
+        );
+        assert_eq!(
+            engine.queue().tracks(),
+            &[f_mp3, f_wav, f_flac, f_opus]
+        );
+
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(matches!(
+            engine.execute(Command::Add(empty_dir)),
+            Response::Err(_)
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
