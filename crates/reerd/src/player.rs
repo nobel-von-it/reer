@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
-use crate::error::{Error, Result};
-use crate::protocol::{Command, Response};
-use crate::queue::{PlaybackState, Queue};
-use crate::waybar::StatusSnapshot;
+use reer_core::error::{Error, Result};
+use reer_core::protocol::{Command, Response};
+use reer_core::queue::{PlaybackState, Queue};
+use reer_core::status::StatusSnapshot;
 
 /// Abstraction over audio output so the engine can be tested without hardware.
 pub trait AudioBackend: Send {
@@ -42,12 +42,10 @@ impl RodioBackend {
 
 impl AudioBackend for RodioBackend {
     fn play_file(&mut self, path: &Path) -> Result<()> {
-        let file = File::open(path).map_err(|e| {
-            Error::Audio(format!("cannot open '{}': {e}", path.display()))
-        })?;
-        let source = Decoder::try_from(file).map_err(|e| {
-            Error::Audio(format!("cannot decode '{}': {e}", path.display()))
-        })?;
+        let file = File::open(path)
+            .map_err(|e| Error::Audio(format!("cannot open '{}': {e}", path.display())))?;
+        let source = Decoder::try_from(file)
+            .map_err(|e| Error::Audio(format!("cannot decode '{}': {e}", path.display())))?;
 
         self.player.stop();
         self.player.append(source);
@@ -157,10 +155,7 @@ impl<B: AudioBackend> PlayerEngine<B> {
             volume: self.queue.volume(),
             index: self.queue.current_index(),
             total: self.queue.len(),
-            track: self
-                .queue
-                .current_track()
-                .map(|p| p.display().to_string()),
+            track: self.queue.current_track().map(|p| p.display().to_string()),
         }
     }
 
@@ -263,7 +258,10 @@ impl<B: AudioBackend> PlayerEngine<B> {
                     )))
                 } else {
                     let idx = self.queue.add(path.clone());
-                    Ok(Response::ok_msg(format!("added [{idx}] {}", path.display())))
+                    Ok(Response::ok_msg(format!(
+                        "added [{idx}] {}",
+                        path.display()
+                    )))
                 }
             }
             Command::Insert { index, path } => {
@@ -507,7 +505,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("reer-dir-test-{}-{nanos}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("reer-dir-test-{}-{nanos}", std::process::id()));
         let sub = root.join("nested");
         fs::create_dir_all(&sub).unwrap();
 
@@ -526,10 +525,7 @@ mod tests {
             resp,
             Response::ok_msg(format!("added 4 track(s) from {}", root.display()))
         );
-        assert_eq!(
-            engine.queue().tracks(),
-            &[f_mp3, f_wav, f_flac, f_opus]
-        );
+        assert_eq!(engine.queue().tracks(), &[f_mp3, f_wav, f_flac, f_opus]);
 
         let empty_dir = root.join("empty");
         fs::create_dir_all(&empty_dir).unwrap();

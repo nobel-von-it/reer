@@ -9,7 +9,7 @@ use crate::protocol::{Command, Response};
 pub fn send_command(socket_path: &Path, command: &Command) -> Result<Response> {
     let mut stream = UnixStream::connect(socket_path).map_err(|err| {
         Error::Protocol(format!(
-            "cannot connect to daemon at '{}': {err} (is `reer daemon` running?)",
+            "cannot connect to daemon at '{}': {err} (is `reerd` running?)",
             socket_path.display()
         ))
     })?;
@@ -40,7 +40,7 @@ where
 fn subscribe_impl(socket_path: &Path, once: bool, on_event: &mut dyn FnMut(&str)) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path).map_err(|err| {
         Error::Protocol(format!(
-            "cannot connect to daemon at '{}': {err} (is `reer daemon` running?)",
+            "cannot connect to daemon at '{}': {err} (is `reerd` running?)",
             socket_path.display()
         ))
     })?;
@@ -51,14 +51,18 @@ fn subscribe_impl(socket_path: &Path, once: bool, on_event: &mut dyn FnMut(&str)
     let mut reader = BufReader::new(stream);
     let mut header = String::new();
     if reader.read_line(&mut header)? == 0 {
-        return Err(Error::Protocol("daemon closed connection unexpectedly".into()));
+        return Err(Error::Protocol(
+            "daemon closed connection unexpectedly".into(),
+        ));
     }
     let header = header.trim_end_matches(['\r', '\n']);
     if let Some(msg) = header.strip_prefix("ERR ") {
         return Err(Error::Protocol(msg.to_string()));
     }
     if header != "OK" {
-        return Err(Error::Protocol(format!("unexpected subscribe header: {header}")));
+        return Err(Error::Protocol(format!(
+            "unexpected subscribe header: {header}"
+        )));
     }
 
     loop {
@@ -79,7 +83,9 @@ fn read_response<R: BufRead>(mut reader: R) -> Result<Response> {
     let mut header = String::new();
     let bytes = reader.read_line(&mut header)?;
     if bytes == 0 {
-        return Err(Error::Protocol("daemon closed connection unexpectedly".into()));
+        return Err(Error::Protocol(
+            "daemon closed connection unexpectedly".into(),
+        ));
     }
 
     let header = header.trim_end_matches(['\r', '\n']);
@@ -98,13 +104,17 @@ fn read_response<R: BufRead>(mut reader: R) -> Result<Response> {
             if let Some(body) = trimmed.strip_prefix("| ") {
                 lines.push(body.to_string());
             } else {
-                return Err(Error::Protocol(format!("malformed response line: {trimmed}")));
+                return Err(Error::Protocol(format!(
+                    "malformed response line: {trimmed}"
+                )));
             }
         }
     } else if let Some(msg) = header.strip_prefix("ERR ") {
         Ok(Response::Err(msg.to_string()))
     } else {
-        Err(Error::Protocol(format!("unexpected response header: {header}")))
+        Err(Error::Protocol(format!(
+            "unexpected response header: {header}"
+        )))
     }
 }
 

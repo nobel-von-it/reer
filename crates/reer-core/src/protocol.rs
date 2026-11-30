@@ -87,9 +87,9 @@ impl Command {
                 Ok(Self::Add(PathBuf::from(rest)))
             }
             "insert" => {
-                let (idx_str, path_str) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-                    Error::InvalidArgument("usage: insert <index> <path>".into())
-                })?;
+                let (idx_str, path_str) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| Error::InvalidArgument("usage: insert <index> <path>".into()))?;
                 let index = parse_usize(idx_str, "index")?;
                 let path_str = path_str.trim_start();
                 if path_str.is_empty() {
@@ -147,7 +147,10 @@ impl Command {
 
     /// Returns `true` if this command may change playback or queue state.
     pub fn is_mutating(&self) -> bool {
-        !matches!(self, Self::List | Self::Status | Self::Subscribe | Self::Ping)
+        !matches!(
+            self,
+            Self::List | Self::Status | Self::Subscribe | Self::Ping
+        )
     }
 }
 

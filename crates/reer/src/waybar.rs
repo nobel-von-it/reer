@@ -3,116 +3,53 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use crate::client;
-use crate::queue::PlaybackState;
+use reer_core::client;
+use reer_core::queue::PlaybackState;
+use reer_core::status::StatusSnapshot;
 
 pub const DEFAULT_MAX_LEN: usize = 32;
 
-/// Compact snapshot of player state used for Waybar/status bar rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusSnapshot {
-    pub state: PlaybackState,
-    pub volume: u8,
-    pub index: Option<usize>,
-    pub total: usize,
-    pub track: Option<String>,
+/// Renders a snapshot as a single-line Waybar custom-module JSON object.
+pub fn render_waybar_json(snap: &StatusSnapshot, max_len: usize) -> String {
+    let icon = match snap.state {
+        PlaybackState::Playing => "󰎈",
+        PlaybackState::Paused => "󰏤",
+        PlaybackState::Stopped => "󰓛",
+    };
+
+    let display_name = snap.track.as_deref().map(track_display_name);
+    let text = match (snap.state, display_name) {
+        (PlaybackState::Stopped, None) => format!("{icon} idle"),
+        (PlaybackState::Stopped, Some(name)) => {
+            format!("{icon} {}", truncate_chars(&name, max_len))
+        }
+        (_, Some(name)) => format!("{icon} {}", truncate_chars(&name, max_len)),
+        (_, None) => format!("{icon} {}", snap.state.as_str()),
+    };
+
+    let pos = match snap.index {
+        Some(i) => format!("{}/{}", i + 1, snap.total),
+        None => format!("-/{}", snap.total),
+    };
+    let track_line = snap.track.as_deref().unwrap_or("none");
+    let tooltip = format!(
+        "state: {} ({pos})\ntrack: {track_line}\nvolume: {}%",
+        snap.state.as_str(),
+        snap.volume
+    );
+
+    format!(
+        "{{\"text\":\"{}\",\"tooltip\":\"{}\",\"class\":\"{}\",\"percentage\":{}}}",
+        escape_json(&text),
+        escape_json(&tooltip),
+        snap.state.as_str(),
+        snap.volume
+    )
 }
 
-impl StatusSnapshot {
-    /// Serializes to a single-line tab-separated wire event.
-    pub fn to_wire(&self) -> String {
-        let idx = self
-            .index
-            .map(|i| i.to_string())
-            .unwrap_or_else(|| "-".into());
-        let track = self
-            .track
-            .as_deref()
-            .unwrap_or("")
-            .replace(['\t', '\r', '\n'], " ");
-        format!(
-            "{}\t{}\t{idx}\t{}\t{track}",
-            self.state.as_str(),
-            self.volume,
-            self.total
-        )
-    }
-
-    /// Parses a wire event produced by [`StatusSnapshot::to_wire`].
-    pub fn from_wire(line: &str) -> Option<Self> {
-        let mut parts = line.splitn(5, '\t');
-        let state = match parts.next()? {
-            "playing" => PlaybackState::Playing,
-            "paused" => PlaybackState::Paused,
-            "stopped" => PlaybackState::Stopped,
-            _ => return None,
-        };
-        let volume = parts.next()?.parse::<u8>().ok()?;
-        let idx_str = parts.next()?;
-        let index = if idx_str == "-" {
-            None
-        } else {
-            Some(idx_str.parse::<usize>().ok()?)
-        };
-        let total = parts.next()?.parse::<usize>().ok()?;
-        let track_raw = parts.next()?;
-        let track = if track_raw.is_empty() {
-            None
-        } else {
-            Some(track_raw.to_string())
-        };
-        Some(Self {
-            state,
-            volume,
-            index,
-            total,
-            track,
-        })
-    }
-
-    /// Renders this snapshot as a single-line Waybar custom-module JSON object.
-    pub fn to_waybar_json(&self, max_len: usize) -> String {
-        let icon = match self.state {
-            PlaybackState::Playing => "󰎈",
-            PlaybackState::Paused => "󰏤",
-            PlaybackState::Stopped => "󰓛",
-        };
-
-        let display_name = self.track.as_deref().map(track_display_name);
-        let text = match (self.state, display_name) {
-            (PlaybackState::Stopped, None) => format!("{icon} idle"),
-            (PlaybackState::Stopped, Some(name)) => {
-                format!("{icon} {}", truncate_chars(&name, max_len))
-            }
-            (_, Some(name)) => format!("{icon} {}", truncate_chars(&name, max_len)),
-            (_, None) => format!("{icon} {}", self.state.as_str()),
-        };
-
-        let pos = match self.index {
-            Some(i) => format!("{}/{}", i + 1, self.total),
-            None => format!("-/{}", self.total),
-        };
-        let track_line = self.track.as_deref().unwrap_or("none");
-        let tooltip = format!(
-            "state: {} ({pos})\ntrack: {track_line}\nvolume: {}%",
-            self.state.as_str(),
-            self.volume
-        );
-
-        format!(
-            "{{\"text\":\"{}\",\"tooltip\":\"{}\",\"class\":\"{}\",\"percentage\":{}}}",
-            escape_json(&text),
-            escape_json(&tooltip),
-            self.state.as_str(),
-            self.volume
-        )
-    }
-}
-
-/// Waybar JSON emitted when the `reer` daemon is not running.
+/// Waybar JSON emitted when the `reerd` daemon is not running.
 pub fn offline_json() -> String {
-    r#"{"text":"","tooltip":"reer daemon is offline","class":"offline","percentage":0}"#
-        .to_string()
+    r#"{"text":"","tooltip":"reerd is offline","class":"offline","percentage":0}"#.to_string()
 }
 
 /// Prints a single Waybar JSON line and exits (never fails if daemon is offline).
@@ -121,7 +58,7 @@ pub fn run_once(socket: &Path, max_len: usize) -> io::Result<()> {
     let mut printed = false;
     let _ = client::subscribe_once(socket, |line| {
         if let Some(snap) = StatusSnapshot::from_wire(line) {
-            let _ = writeln!(out, "{}", snap.to_waybar_json(max_len));
+            let _ = writeln!(out, "{}", render_waybar_json(&snap, max_len));
             let _ = out.flush();
             printed = true;
         }
@@ -142,7 +79,7 @@ pub fn run_stream(socket: &Path, max_len: usize) -> io::Result<()> {
         let res = client::subscribe(socket, |line| {
             was_offline = false;
             if let Some(snap) = StatusSnapshot::from_wire(line) {
-                let _ = writeln!(out, "{}", snap.to_waybar_json(max_len));
+                let _ = writeln!(out, "{}", render_waybar_json(&snap, max_len));
                 let _ = out.flush();
             }
         });
@@ -242,7 +179,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_roundtrip_and_json_rendering() {
+    fn json_rendering() {
         let snap = StatusSnapshot {
             state: PlaybackState::Playing,
             volume: 85,
@@ -251,10 +188,7 @@ mod tests {
             track: Some("/music/02 \"Quoted\" Song.flac".into()),
         };
 
-        let wire = snap.to_wire();
-        assert_eq!(StatusSnapshot::from_wire(&wire), Some(snap.clone()));
-
-        let json = snap.to_waybar_json(12);
+        let json = render_waybar_json(&snap, 12);
         assert!(json.contains("\"class\":\"playing\""));
         assert!(json.contains("\"percentage\":85"));
         assert!(json.contains("󰎈 02 \\\"Quoted\\\"…"));
@@ -270,7 +204,7 @@ mod tests {
             total: 0,
             track: None,
         };
-        let json = snap.to_waybar_json(DEFAULT_MAX_LEN);
+        let json = render_waybar_json(&snap, DEFAULT_MAX_LEN);
         assert!(json.contains("\"text\":\"󰓛 idle\""));
         assert!(json.contains("\"class\":\"stopped\""));
     }

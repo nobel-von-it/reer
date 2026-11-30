@@ -1,17 +1,20 @@
 use std::env;
 use std::path::PathBuf;
 
-use crate::daemon;
-use crate::error::{Error, Result};
-use crate::protocol::{Command, DEFAULT_VOLUME_STEP};
+use reer_core::error::{Error, Result};
+use reer_core::protocol::{Command, DEFAULT_VOLUME_STEP};
+use reer_core::socket;
+
 use crate::waybar;
 
 /// Parsed CLI action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Help,
-    Daemon { socket: PathBuf },
-    Send { socket: PathBuf, command: Command },
+    Send {
+        socket: PathBuf,
+        command: Command,
+    },
     Waybar {
         socket: PathBuf,
         once: bool,
@@ -28,7 +31,6 @@ USAGE:
     reer [--socket <PATH>] <COMMAND> [ARGS...]
 
 COMMANDS:
-    daemon                 Start the audio daemon
     play [INDEX]           Play current track or track at INDEX
     stop                   Stop playback
     pause                  Pause playback
@@ -51,6 +53,9 @@ COMMANDS:
     shutdown               Stop the running daemon
     help                   Show this help message
 
+DAEMON:
+    Start the audio daemon with `reerd [--socket <PATH>]`.
+
 ENVIRONMENT:
     REER_SOCKET            Override default Unix socket path"
 }
@@ -62,7 +67,7 @@ where
     S: Into<String>,
 {
     let mut iter = args.into_iter().map(Into::into);
-    let mut socket = daemon::default_socket_path();
+    let mut socket = socket::default_socket_path();
 
     let first = match iter.next() {
         Some(arg) => arg,
@@ -85,15 +90,9 @@ where
     let rest: Vec<String> = iter.collect();
     match cmd.as_str() {
         "help" | "--help" | "-h" => Ok(Action::Help),
-        "daemon" => {
-            if !rest.is_empty() {
-                return Err(Error::InvalidArgument(format!(
-                    "unexpected argument(s) for daemon: {}",
-                    rest.join(" ")
-                )));
-            }
-            Ok(Action::Daemon { socket })
-        }
+        "daemon" => Err(Error::InvalidArgument(
+            "the daemon is a separate binary; run `reerd` instead".into(),
+        )),
         "waybar" => parse_waybar_args(socket, &rest),
         _ => {
             let command = parse_client_command(&cmd, &rest)?;
@@ -138,7 +137,9 @@ fn parse_client_command(cmd: &str, args: &[String]) -> Result<Command> {
                 index: parse_usize(idx, "index")?,
                 path: resolve_path(path)?,
             }),
-            _ => Err(Error::InvalidArgument("usage: insert <index> <path>".into())),
+            _ => Err(Error::InvalidArgument(
+                "usage: insert <index> <path>".into(),
+            )),
         },
         "rm" => match args {
             [idx] => Ok(Command::Remove(parse_usize(idx, "index")?)),
@@ -166,9 +167,9 @@ fn parse_waybar_args(socket: PathBuf, args: &[String]) -> Result<Action> {
             "--print-config" => print_config = true,
             "--max-len" => {
                 i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| Error::InvalidArgument("missing value after --max-len".into()))?;
+                let val = args.get(i).ok_or_else(|| {
+                    Error::InvalidArgument("missing value after --max-len".into())
+                })?;
                 max_len = parse_usize(val, "max-len")?;
             }
             other => {
@@ -220,18 +221,29 @@ fn resolve_path(raw: &str) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]
-    fn parse_help_and_daemon() {
+    fn parse_help_and_daemon_hint() {
         assert_eq!(parse_args::<_, String>([]).unwrap(), Action::Help);
         assert_eq!(parse_args(["--help"]).unwrap(), Action::Help);
-        assert!(matches!(
-            parse_args(["--socket", "/tmp/test.sock", "daemon"]).unwrap(),
-            Action::Daemon { socket } if socket == Path::new("/tmp/test.sock")
-        ));
+        assert!(
+            parse_args(["daemon"])
+                .unwrap_err()
+                .to_string()
+                .contains("reerd")
+        );
+    }
+
+    #[test]
+    fn parse_socket_override() {
+        assert_eq!(
+            parse_args(["--socket", "/tmp/test.sock", "status"]).unwrap(),
+            Action::Send {
+                socket: PathBuf::from("/tmp/test.sock"),
+                command: Command::Status,
+            }
+        );
     }
 
     #[test]

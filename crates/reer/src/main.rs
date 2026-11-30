@@ -1,11 +1,14 @@
 use std::env;
 use std::process;
 
-use reer::cli::{self, Action};
-use reer::client;
-use reer::daemon;
-use reer::protocol::Response;
-use reer::waybar;
+use reer_core::Result;
+use reer_core::client;
+use reer_core::protocol::Response;
+
+use crate::cli::Action;
+
+mod cli;
+mod waybar;
 
 fn main() {
     if let Err(err) = run() {
@@ -14,15 +17,11 @@ fn main() {
     }
 }
 
-fn run() -> reer::Result<()> {
+fn run() -> Result<()> {
     match cli::parse_args(env::args().skip(1))? {
         Action::Help => {
             println!("{}", cli::help_text());
             Ok(())
-        }
-        Action::Daemon { socket } => {
-            eprintln!("reer daemon listening on {}", socket.display());
-            daemon::run(&socket)
         }
         Action::Send { socket, command } => match client::send_command(&socket, &command)? {
             Response::Ok(lines) => {

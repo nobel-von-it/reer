@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reer::client;
-use reer::daemon;
-use reer::player::AudioBackend;
-use reer::protocol::{Command, Response};
+use reer_core::client;
+use reer_core::protocol::{Command, Response};
+
+use reerd::daemon;
+use reerd::player::AudioBackend;
 
 #[derive(Default, Clone)]
 struct SharedMockState {
@@ -22,7 +23,7 @@ struct MockBackend {
 }
 
 impl AudioBackend for MockBackend {
-    fn play_file(&mut self, path: &Path) -> reer::Result<()> {
+    fn play_file(&mut self, path: &Path) -> reer_core::Result<()> {
         self.state.lock().unwrap().played.push(path.to_path_buf());
         Ok(())
     }
@@ -194,8 +195,8 @@ fn full_daemon_client_workflow() {
 
 #[test]
 fn waybar_subscribe_receives_live_events() {
-    use reer::queue::PlaybackState;
-    use reer::waybar::StatusSnapshot;
+    use reer_core::queue::PlaybackState;
+    use reer_core::status::StatusSnapshot;
 
     let socket = temp_socket_path();
     let socket_srv = socket.clone();

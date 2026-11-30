@@ -1,0 +1,8 @@
+[package]
+name = "reerd"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+reer-core.workspace = true
+rodio.workspace = true

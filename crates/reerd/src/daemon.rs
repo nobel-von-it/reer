@@ -1,45 +1,25 @@
-use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::error::{Error, Result};
+use reer_core::error::{Error, Result};
+use reer_core::protocol::{Command, Response};
+
 use crate::player::{AudioBackend, PlayerEngine, RodioBackend};
-use crate::protocol::{Command, Response};
 
-/// Resolves the default Unix socket path for `reer`.
-pub fn default_socket_path() -> PathBuf {
-    if let Ok(path) = env::var("REER_SOCKET")
-        && !path.is_empty()
-    {
-        return PathBuf::from(path);
-    }
-
-    if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
-    {
-        return PathBuf::from(runtime_dir).join("reer.sock");
-    }
-
-    PathBuf::from("/tmp/reer.sock")
-}
-
-/// Runs the `reer` daemon using the default `rodio` audio backend.
+/// Runs the daemon using the default `rodio` audio backend.
 pub fn run(socket_path: &Path) -> Result<()> {
     let backend = RodioBackend::open_default()?;
     run_with_backend(socket_path, backend)
 }
 
 /// Runs the `reer` daemon with a custom [`AudioBackend`].
-pub fn run_with_backend<B: AudioBackend + 'static>(
-    socket_path: &Path,
-    backend: B,
-) -> Result<()> {
+pub fn run_with_backend<B: AudioBackend + 'static>(socket_path: &Path, backend: B) -> Result<()> {
     prepare_socket_path(socket_path)?;
 
     let listener = UnixListener::bind(socket_path)?;
@@ -72,7 +52,7 @@ pub fn run_with_backend<B: AudioBackend + 'static>(
         match listener.accept() {
             Ok((stream, _addr)) => {
                 if let Err(err) = handle_client(stream, &engine, &subscribers, &running) {
-                    eprintln!("reer daemon client error: {err}");
+                    eprintln!("reerd client error: {err}");
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {

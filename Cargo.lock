@@ -634,6 +634,18 @@ dependencies = [
 name = "reer"
 version = "0.1.0"
 dependencies = [
+ "reer-core",
+]
+
+[[package]]
+name = "reer-core"
+version = "0.1.0"
+
+[[package]]
+name = "reerd"
+version = "0.1.0"
+dependencies = [
+ "reer-core",
  "rodio",
 ]
 
