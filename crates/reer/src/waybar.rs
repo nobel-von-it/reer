@@ -186,6 +186,10 @@ mod tests {
             index: Some(1),
             total: 4,
             track: Some("/music/02 \"Quoted\" Song.flac".into()),
+            elapsed_ms: None,
+            duration_ms: None,
+            title: None,
+            artist: None,
         };
 
         let json = render_waybar_json(&snap, 12);
@@ -203,6 +207,10 @@ mod tests {
             index: None,
             total: 0,
             track: None,
+            elapsed_ms: None,
+            duration_ms: None,
+            title: None,
+            artist: None,
         };
         let json = render_waybar_json(&snap, DEFAULT_MAX_LEN);
         assert!(json.contains("\"text\":\"󰓛 idle\""));

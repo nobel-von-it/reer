@@ -15,6 +15,7 @@ pub enum Command {
     Toggle,
     NextTrack,
     PrevTrack,
+    Seek(u64),
     VolumeUp(u8),
     VolumeDown(u8),
     SetVolume(u8),
@@ -57,6 +58,14 @@ impl Command {
             "toggle" => ensure_no_args(rest, Self::Toggle),
             "next-track" | "next" => ensure_no_args(rest, Self::NextTrack),
             "prev-track" | "prev" => ensure_no_args(rest, Self::PrevTrack),
+            "seek" => {
+                if rest.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "missing position in seconds (e.g. seek 84)".into(),
+                    ));
+                }
+                Ok(Self::Seek(parse_u64(rest, "position")?))
+            }
             "vol+" => {
                 let step = if rest.is_empty() {
                     DEFAULT_VOLUME_STEP
@@ -129,6 +138,7 @@ impl Command {
             Self::Toggle => "toggle".into(),
             Self::NextTrack => "next-track".into(),
             Self::PrevTrack => "prev-track".into(),
+            Self::Seek(secs) => format!("seek {secs}"),
             Self::VolumeUp(step) => format!("vol+ {step}"),
             Self::VolumeDown(step) => format!("vol- {step}"),
             Self::SetVolume(v) => format!("vol {v}"),
@@ -227,6 +237,11 @@ fn parse_u8(s: &str, name: &str) -> Result<u8> {
         .map_err(|_| Error::InvalidArgument(format!("invalid {name}: '{s}'")))
 }
 
+fn parse_u64(s: &str, name: &str) -> Result<u64> {
+    s.parse::<u64>()
+        .map_err(|_| Error::InvalidArgument(format!("invalid {name}: '{s}'")))
+}
+
 fn validate_single_line(s: &str) -> Result<()> {
     if s.contains('\n') || s.contains('\r') {
         return Err(Error::InvalidArgument(
@@ -250,6 +265,7 @@ mod tests {
             "resume",
             "next-track",
             "prev-track",
+            "seek 84",
             "vol+ 10",
             "vol- 5",
             "vol 75",

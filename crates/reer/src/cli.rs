@@ -38,6 +38,7 @@ COMMANDS:
     toggle                 Toggle between play and pause
     next-track             Play next track in queue (alias: next)
     prev-track             Play previous track in queue (alias: prev)
+    seek <SECONDS>         Seek to a position in the current track
     vol+ [STEP]            Increase volume (default step: 5)
     vol- [STEP]            Decrease volume (default step: 5)
     vol <0..100>           Set volume to exact percentage
@@ -114,6 +115,10 @@ fn parse_client_command(cmd: &str, args: &[String]) -> Result<Command> {
         "toggle" => no_args(args, Command::Toggle),
         "next-track" | "next" => no_args(args, Command::NextTrack),
         "prev-track" | "prev" => no_args(args, Command::PrevTrack),
+        "seek" => match args {
+            [secs] => Ok(Command::Seek(parse_u64(secs, "position")?)),
+            _ => Err(Error::InvalidArgument("usage: seek <seconds>".into())),
+        },
         "vol+" => match args {
             [] => Ok(Command::VolumeUp(DEFAULT_VOLUME_STEP)),
             [step] => Ok(Command::VolumeUp(parse_u8(step, "step")?)),
@@ -210,6 +215,11 @@ fn parse_u8(s: &str, name: &str) -> Result<u8> {
         .map_err(|_| Error::InvalidArgument(format!("invalid {name}: '{s}'")))
 }
 
+fn parse_u64(s: &str, name: &str) -> Result<u64> {
+    s.parse::<u64>()
+        .map_err(|_| Error::InvalidArgument(format!("invalid {name}: '{s}'")))
+}
+
 fn resolve_path(raw: &str) -> Result<PathBuf> {
     let path = PathBuf::from(raw);
     if path.is_absolute() {
@@ -268,5 +278,13 @@ mod tests {
                 ..
             }
         ));
+
+        assert_eq!(
+            parse_args(["seek", "84"]).unwrap(),
+            Action::Send {
+                socket: reer_core::socket::default_socket_path(),
+                command: Command::Seek(84),
+            }
+        );
     }
 }
