@@ -1,0 +1,12 @@
+[package]
+name = "reer-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+reer-core = { path = "../reer-core" }
+gpui = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", tag = "v1.31.0", features = ["font-kit", "wayland", "x11"] }
+async-channel = "1.8"
+anyhow = "1.0.105"
+unicode-segmentation = "1.13"
