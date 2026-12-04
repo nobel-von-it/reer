@@ -9,3 +9,5 @@ edition = "2024"
 [workspace.dependencies]
 reer-core = { path = "crates/reer-core" }
 rodio = "0.23"
+lofty = "0.25"
+zbus = "5.19"

@@ -6,3 +6,5 @@ edition.workspace = true
 [dependencies]
 reer-core.workspace = true
 rodio.workspace = true
+lofty.workspace = true
+zbus.workspace = true
