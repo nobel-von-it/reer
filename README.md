@@ -1,21 +1,21 @@
 # reer
 
-Лёгкий музыкальный сервер (по мотивам MPD) в виде демона `reerd` и CLI-клиента `reer` (по мотивам `mpc`) на Rust с минимумом зависимостей (`rodio` для декодирования и вывода звука, `lofty` для чтения тегов, `zbus` для MPRIS в демоне + `std` для всего остального).
+A lightweight music server (inspired by MPD) consisting of the `reerd` daemon and the `reer` CLI client (inspired by `mpc`), written in Rust with minimal dependencies (`rodio` for audio decoding and output in the daemon, `lofty` for tag reading, `zbus` for MPRIS in the daemon, plus `std` for everything else).
 
-Проект — Cargo workspace из трёх независимых crate-ов: общей библиотеки `reer-core`, демона `reerd` и клиентского CLI `reer`.
+The project is a Cargo workspace of three independent crates: the shared `reer-core` library, the `reerd` daemon, and the `reer` CLI client.
 
-## Быстрый старт
+## Quick Start
 
-Сборка и запуск демона в отдельном терминале (или в фоне через `&`):
+Build and start the daemon in a separate terminal (or in the background via `&`):
 
 ```bash
 cargo run -p reerd
 ```
 
-Управление из другого терминала:
+Control from another terminal:
 
 ```bash
-# Очередь
+# Queue
 cargo run -p reer -- add ./music/track1.mp3
 cargo run -p reer -- add ./music/track2.flac
 cargo run -p reer -- insert 1 ./music/intro.ogg
@@ -24,7 +24,7 @@ cargo run -p reer -- shuffle
 cargo run -p reer -- rm 1
 cargo run -p reer -- clear
 
-# Воспроизведение и громкость
+# Playback and volume
 cargo run -p reer -- play
 cargo run -p reer -- pause
 cargo run -p reer -- resume
@@ -38,44 +38,44 @@ cargo run -p reer -- stop
 cargo run -p reer -- shutdown
 ```
 
-После `cargo build --release` бинарники находятся в `target/release/reerd` и `target/release/reer`.
+After `cargo build --release`, the binaries are located at `target/release/reerd` and `target/release/reer`.
 
-По умолчанию используется Unix-сокет `$XDG_RUNTIME_DIR/reer.sock` (или `/tmp/reer.sock`). Переопределяется через `--socket <PATH>` (у обоих бинарников) или `REER_SOCKET`.
+By default, the Unix socket `$XDG_RUNTIME_DIR/reer.sock` is used (or `/tmp/reer.sock`). Override with `--socket <PATH>` (for both binaries) or `REER_SOCKET`.
 
-Waybar-модуль (`reer waybar [--once] [--max-len N]`, пример конфига — `reer waybar --print-config`) подключается к тому же сокету.
+The Waybar module (`reer waybar [--once] [--max-len N]`, example config via `reer waybar --print-config`) connects to the same socket.
 
-## Интеграция с рабочим столом (MPRIS / Noctalia)
+## Desktop Integration (MPRIS / Noctalia)
 
-`reerd` автоматически публикует MPRIS-плеер `org.mpris.MediaPlayer2.reer` на объекте `/org/mpris/MediaPlayer2`, если доступна сессионная шина D-Bus. Никакой дополнительной настройки не требуется: демон экспортирует название, исполнителя, длительность, позицию, состояние воспроизведения и громкость, а команды `Play`/`Pause`/`Stop`/`Next`/`Previous`/`Seek`/`SetPosition`/`Volume` пересылает в обычный движок `reer`.
+`reerd` automatically publishes the MPRIS player `org.mpris.MediaPlayer2.reer` on object `/org/mpris/MediaPlayer2`, if a session D-Bus bus is available. No additional configuration is required: the daemon exports title, artist, duration, position, playback state, and volume, and forwards commands `Play`/`Pause`/`Stop`/`Next`/`Previous`/`Seek`/`SetPosition`/`Volume` to the regular `reer` engine.
 
-Это позволяет использовать встроенные медиа-виджеты рабочих столов, в частности **Noctalia v5+**:
+This allows using built-in desktop media widgets, particularly **Noctalia v5+**:
 
-1. Запустите `reerd` как обычно.
-2. В конфигурации Noctalia добавьте виджет `media` в бар, control center или на рабочий стол.
-3. Виджет сам найдёт `reer` по MPRIS и будет показывать текущий трек, а его кнопки и полоса перемотки будут управлять демоном.
+1. Start `reerd` as usual.
+2. In the Noctalia configuration, add the `media` widget to the bar, control center, or desktop.
+3. The widget will find `reer` via MPRIS itself, display the current track, and its buttons and seek bar will control the daemon.
 
-Если сессионная шина недоступна (headless/CI), сервис просто не запускается, а `reerd` продолжает работать через Unix-сокет.
+If the session bus is unavailable (headless/CI), the service simply does not start, and `reerd` continues working through the Unix socket.
 
-## Архитектура
+## Architecture
 
-- `crates/reer-core` — общая библиотека, не зависит от аудио и CLI:
-  - `error.rs` — единый тип ошибок `reer_core::Error`
-  - `protocol.rs` — текстовый строчный протокол (`Command`, `Response`)
-  - `queue.rs` — state-machine очереди (`Queue`, `PlaybackState`)
-  - `status.rs` — wire-формат снимков состояния для подписчиков
-  - `client.rs` — клиент поверх `UnixStream`
-  - `socket.rs` — разрешение пути сокета по умолчанию
-- `crates/reerd` — демон (бинарник `reerd` + библиотека для тестов):
-  - `player.rs` — трейт `AudioBackend`, реализация `RodioBackend` и движок `PlayerEngine<B>`
-  - `daemon.rs` — Unix-socket сервер с авто-переключением треков и рассылкой статуса
-  - `mpris.rs` — MPRIS D-Bus сервис для интеграции с рабочими столами (Noctalia и др.)
-- `crates/reer` — клиентский frontend (бинарник `reer`):
-  - `cli.rs` — разбор аргументов командной строки
-  - `waybar.rs` — рендеринг Waybar JSON из снимков состояния
+- `crates/reer-core` — shared library, independent of audio and CLI:
+  - `error.rs` — unified `reer_core::Error` type
+  - `protocol.rs` — text line protocol (`Command`, `Response`)
+  - `queue.rs` — queue state machine (`Queue`, `PlaybackState`)
+  - `status.rs` — wire format of status snapshots for subscribers
+  - `client.rs` — client over `UnixStream`
+  - `socket.rs` — default socket path resolution
+- `crates/reerd` — daemon (binary `reerd` + library for tests):
+  - `player.rs` — `AudioBackend` trait, `RodioBackend` implementation, and `PlayerEngine<B>` engine
+  - `daemon.rs` — Unix-socket server with automatic track switching and status broadcasting
+  - `mpris.rs` — MPRIS D-Bus service for desktop integration (Noctalia and others)
+- `crates/reer` — client frontend (binary `reer`):
+  - `cli.rs` — command-line argument parsing
+  - `waybar.rs` — Waybar JSON rendering from status snapshots
 
-Демон и клиент общаются только через протокол из `reer-core`, поэтому CLI не тянет за собой `rodio`, а демон не знает ничего про аргументы CLI.
+The daemon and client communicate only via the protocol from `reer-core`, so the CLI does not pull in `rodio`, and the daemon knows nothing about CLI arguments.
 
-## Тесты
+## Tests
 
 ```bash
 cargo test --workspace
