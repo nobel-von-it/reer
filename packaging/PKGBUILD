@@ -1,0 +1,21 @@
+pkgname=reer
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64')
+depends=()
+makedepends=('cargo')
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/reerd"   "$pkgdir/usr/bin/reerd"
+  install -Dm755 "target/release/reer"     "$pkgdir/usr/bin/reer"
+  install -Dm755 "target/release/reer-gui" "$pkgdir/usr/bin/reer-gui"
+  install -Dm644 "packaging/reerd.service" "$pkgdir/usr/lib/systemd/user/reerd.service"
+  install -Dm644 "assets/icon.png"         "$pkgdir/usr/share/icons/hicolor/256x256/apps/reer.png"
+  install -Dm644 "packaging/reer-gui.desktop" "$pkgdir/usr/share/applications/reer-gui.desktop"
+}

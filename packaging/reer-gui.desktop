@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=reer-gui
+GenericName=Music Player
+Comment=Graphical client for the reer music server
+Exec=reer-gui
+Icon=reer
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;audio;mpd;waybar;
+StartupNotify=false
