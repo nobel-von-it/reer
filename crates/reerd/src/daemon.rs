@@ -5,12 +5,16 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reer_core::error::{Error, Result};
 use reer_core::protocol::{Command, Response};
+use reer_core::queue::PlaybackState;
 
 use crate::player::{AudioBackend, PlayerEngine, RodioBackend};
+
+/// How often progress snapshots are published while playing.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Runs the daemon using the default `rodio` audio backend.
 pub fn run(socket_path: &Path) -> Result<()> {
@@ -29,20 +33,31 @@ pub fn run_with_backend<B: AudioBackend + 'static>(socket_path: &Path, backend: 
     let engine = Arc::new(Mutex::new(PlayerEngine::new(backend)));
     let subscribers: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
 
+    let mpris = crate::mpris::spawn(Arc::clone(&engine), Arc::clone(&running));
+
     let watcher_running = Arc::clone(&running);
     let watcher_engine = Arc::clone(&engine);
     let watcher_subs = Arc::clone(&subscribers);
     let watcher = thread::spawn(move || {
+        let mut last_progress = Instant::now();
         while watcher_running.load(Ordering::Relaxed) {
-            let changed_snapshot = watcher_engine.lock().ok().and_then(|mut guard| {
-                if guard.tick() {
-                    Some(guard.snapshot().to_wire())
-                } else {
-                    None
+            let line = match watcher_engine.lock() {
+                Ok(mut guard) => {
+                    let changed = guard.tick();
+                    let playing = guard.queue().state() == PlaybackState::Playing;
+                    let progress_due = playing && last_progress.elapsed() >= PROGRESS_INTERVAL;
+                    if changed || progress_due {
+                        Some(guard.snapshot().to_wire())
+                    } else {
+                        None
+                    }
                 }
-            });
-            if let Some(line) = changed_snapshot {
+                Err(_) => break,
+            };
+
+            if let Some(line) = line {
                 broadcast_line(&watcher_subs, &line);
+                last_progress = Instant::now();
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -61,6 +76,7 @@ pub fn run_with_backend<B: AudioBackend + 'static>(socket_path: &Path, backend: 
             Err(err) => {
                 running.store(false, Ordering::SeqCst);
                 let _ = watcher.join();
+                let _ = mpris.join();
                 let _ = fs::remove_file(socket_path);
                 return Err(Error::Io(err));
             }
@@ -68,6 +84,7 @@ pub fn run_with_backend<B: AudioBackend + 'static>(socket_path: &Path, backend: 
     }
 
     let _ = watcher.join();
+    let _ = mpris.join();
     let _ = fs::remove_file(socket_path);
     Ok(())
 }

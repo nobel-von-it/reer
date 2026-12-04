@@ -4,4 +4,5 @@
 //! Keeping the daemon logic in a library makes it testable with mock audio backends.
 
 pub mod daemon;
+pub mod mpris;
 pub mod player;
