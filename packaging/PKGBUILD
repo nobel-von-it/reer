@@ -4,6 +4,10 @@ pkgrel=1
 arch=('x86_64')
 depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxinerama' 'libxrender' 'libxfixes' 'libxext' 'fontconfig' 'freetype2' 'cairo' 'dbus' 'libdrm' 'mesa' 'libinput' 'systemd-libs' 'alsa-lib')
 makedepends=('cargo' 'pkgconf')
+# makepkg's LTO flags make the C shim in wayland-backend (compiled through
+# the cc crate) a GCC LTO object, which Rust's bundled lld cannot link:
+# rust-lld: error: undefined symbol: wl_log_trampoline_to_rust_client
+options=(!lto)
 
 build() {
   cd "$startdir/.."
@@ -18,4 +22,16 @@ package() {
   install -Dm644 "packaging/reerd.service" "$pkgdir/usr/lib/systemd/user/reerd.service"
   install -Dm644 "assets/icon.png"         "$pkgdir/usr/share/icons/hicolor/256x256/apps/reer.png"
   install -Dm644 "packaging/reer-gui.desktop" "$pkgdir/usr/share/applications/reer-gui.desktop"
+}
+
+post_install() {
+  systemctl --user enable reerd.service 2>/dev/null || true
+}
+
+post_upgrade() {
+  systemctl --user enable reerd.service 2>/dev/null || true
+}
+
+pre_remove() {
+  systemctl --user disable reerd.service 2>/dev/null || true
 }
