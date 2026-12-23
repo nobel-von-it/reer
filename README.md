@@ -66,7 +66,7 @@ If the session bus is unavailable (headless/CI), the service simply does not sta
   - `client.rs` — client over `UnixStream`
   - `socket.rs` — default socket path resolution
 - `crates/reerd` — daemon (binary `reerd` + library for tests):
-  - `player.rs` — `AudioBackend` trait, `RodioBackend` implementation, and `PlayerEngine<B>` engine
+  - `player.rs` — `AudioBackend` trait, `RodioBackend` implementation, and `PlayerEngine<B>` engine. The daemon follows the system default output device (PulseAudio/PipeWire default sink) and reopens the stream when it changes, so plugging in headphones moves playback automatically.
   - `daemon.rs` — Unix-socket server with automatic track switching and status broadcasting
   - `mpris.rs` — MPRIS D-Bus service for desktop integration (Noctalia and others)
 - `crates/reer` — client frontend (binary `reer`):

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lofty::prelude::*;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 
 use reer_core::error::{Error, Result};
@@ -33,28 +34,64 @@ pub trait AudioBackend: Send {
     fn seek(&mut self, _position: Duration) -> Result<()> {
         Ok(())
     }
+
+    /// Reopens the system default output device if it changed.
+    ///
+    /// Returns `true` when the output was reconnected. Backends that cannot
+    /// detect device changes keep the default no-op implementation.
+    fn refresh_default_output(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Returns a stable identifier of the current system default output device.
+///
+/// With CPAL's PulseAudio backend (enabled in `Cargo.toml`) this is the name of
+/// the current default sink, so it changes when headphones are plugged in or
+/// the user selects another output in the system sound settings.
+fn default_output_id() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|device| device.id().ok())
+        .map(|id| id.to_string())
+}
+
+/// Opens a fresh stream on the current default output device.
+fn open_default_output() -> Result<(MixerDeviceSink, Player, Option<String>)> {
+    let mut sink_handle = DeviceSinkBuilder::open_default_sink()
+        .map_err(|e| Error::Audio(format!("failed to open default audio device: {e}")))?;
+    // Keep the audio stream alive for the lifetime of the backend.
+    sink_handle.log_on_drop(false);
+    let player = Player::connect_new(sink_handle.mixer());
+    Ok((sink_handle, player, default_output_id()))
 }
 
 /// Default audio backend powered by `rodio`.
 pub struct RodioBackend {
-    _sink_handle: MixerDeviceSink,
+    // Dropping the sink stops the stream, so it must outlive `player`.
+    sink_handle: MixerDeviceSink,
     player: Player,
     duration: Option<Duration>,
+    /// Track currently loaded in `player`, kept so it can be restored after a
+    /// device switch.
+    track: Option<PathBuf>,
+    volume: u8,
+    output_id: Option<String>,
 }
 
 impl RodioBackend {
     /// Opens the default system audio output device.
     pub fn open_default() -> Result<Self> {
-        let mut sink_handle = DeviceSinkBuilder::open_default_sink()
-            .map_err(|e| Error::Audio(format!("failed to open default audio device: {e}")))?;
-        // Keep the audio stream alive for the lifetime of the backend.
-        sink_handle.log_on_drop(false);
-        let player = Player::connect_new(sink_handle.mixer());
-        player.set_volume(f32::from(Queue::DEFAULT_VOLUME) / 100.0);
+        let (sink_handle, player, output_id) = open_default_output()?;
+        let volume = Queue::DEFAULT_VOLUME;
+        player.set_volume(f32::from(volume) / 100.0);
         Ok(Self {
-            _sink_handle: sink_handle,
+            sink_handle,
             player,
             duration: None,
+            track: None,
+            volume,
+            output_id,
         })
     }
 }
@@ -71,12 +108,14 @@ impl AudioBackend for RodioBackend {
         self.player.append(source);
         self.player.play();
         self.duration = duration;
+        self.track = Some(path.to_path_buf());
         Ok(())
     }
 
     fn stop(&mut self) {
         self.player.stop();
         self.duration = None;
+        self.track = None;
     }
 
     fn pause(&mut self) {
@@ -89,6 +128,7 @@ impl AudioBackend for RodioBackend {
 
     fn set_volume(&mut self, volume: u8) {
         let clamped = volume.min(Queue::MAX_VOLUME);
+        self.volume = clamped;
         self.player.set_volume(f32::from(clamped) / 100.0);
     }
 
@@ -111,6 +151,53 @@ impl AudioBackend for RodioBackend {
         self.player
             .try_seek(position)
             .map_err(|e| Error::Audio(format!("seek failed: {e}")))
+    }
+
+    fn refresh_default_output(&mut self) -> Result<bool> {
+        let Some(new_id) = default_output_id() else {
+            return Ok(false);
+        };
+        if self.output_id.as_deref() == Some(new_id.as_str()) {
+            return Ok(false);
+        }
+
+        // Snapshot playback state so the switch is transparent to the user.
+        let track = self.track.clone();
+        let duration = self.duration;
+        let volume = self.volume;
+        let position = track.as_ref().map(|_| self.player.get_pos());
+        let was_paused = self.player.is_paused();
+
+        let (sink_handle, player, output_id) = open_default_output()?;
+        let mut player = player;
+        player.set_volume(f32::from(volume) / 100.0);
+
+        if let Some(path) = &track {
+            let file = File::open(path)
+                .map_err(|e| Error::Audio(format!("cannot open '{}': {e}", path.display())))?;
+            let source = Decoder::try_from(file)
+                .map_err(|e| Error::Audio(format!("cannot decode '{}': {e}", path.display())))?;
+            player.append(source);
+            player.play();
+            if let Some(position) = position
+                && position > Duration::ZERO
+            {
+                player
+                    .try_seek(position)
+                    .map_err(|e| Error::Audio(format!("seek after output switch failed: {e}")))?;
+            }
+            if was_paused {
+                player.pause();
+            }
+        }
+
+        // Dropping the old sink stops the old stream; `player` is moved over
+        // at the same time so no stale handles remain.
+        self.sink_handle = sink_handle;
+        self.player = player;
+        self.duration = duration;
+        self.output_id = output_id;
+        Ok(true)
     }
 }
 
@@ -285,6 +372,18 @@ impl<B: AudioBackend> PlayerEngine<B> {
             return true;
         }
         false
+    }
+
+    /// Reopens the audio output when the system default output device changed.
+    /// Returns `true` if playback was moved to a different device.
+    pub fn refresh_output(&mut self) -> bool {
+        match self.backend.refresh_default_output() {
+            Ok(changed) => changed,
+            Err(err) => {
+                eprintln!("reerd: failed to switch audio output: {err}");
+                false
+            }
+        }
     }
 
     /// Executes a protocol command and returns a protocol response.
@@ -504,6 +603,8 @@ mod tests {
         position: Option<Duration>,
         duration: Option<Duration>,
         seeked: Vec<Duration>,
+        refreshes: usize,
+        refresh_result: bool,
     }
 
     impl AudioBackend for MockBackend {
@@ -550,6 +651,11 @@ mod tests {
             self.seeked.push(position);
             self.position = Some(position);
             Ok(())
+        }
+
+        fn refresh_default_output(&mut self) -> Result<bool> {
+            self.refreshes += 1;
+            Ok(self.refresh_result)
         }
     }
 
@@ -647,6 +753,16 @@ mod tests {
         engine.tick();
         assert_eq!(engine.queue().current_index(), None);
         assert_eq!(engine.queue().state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn engine_refreshes_audio_output() {
+        let mut backend = MockBackend::default();
+        backend.refresh_result = true;
+        let mut engine = PlayerEngine::new(backend);
+
+        assert!(engine.refresh_output());
+        assert_eq!(engine.backend.refreshes, 1);
     }
 
     #[test]

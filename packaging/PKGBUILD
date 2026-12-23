@@ -2,8 +2,8 @@ pkgname=reer
 pkgver=0.1.0
 pkgrel=1
 arch=('x86_64')
-depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxinerama' 'libxrender' 'libxfixes' 'libxext' 'fontconfig' 'freetype2' 'cairo' 'dbus' 'libdrm' 'mesa' 'libinput' 'systemd-libs' 'alsa-lib')
-makedepends=('cargo' 'pkgconf')
+depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxinerama' 'libxrender' 'libxfixes' 'libxext' 'fontconfig' 'freetype2' 'cairo' 'dbus' 'libdrm' 'mesa' 'libinput' 'systemd-libs' 'alsa-lib' 'libpulse')
+makedepends=('cargo' 'pkgconf' 'libpulse')
 # makepkg's LTO flags make the C shim in wayland-backend (compiled through
 # the cc crate) a GCC LTO object, which Rust's bundled lld cannot link:
 # rust-lld: error: undefined symbol: wl_log_trampoline_to_rust_client

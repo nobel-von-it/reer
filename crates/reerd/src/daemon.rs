@@ -16,6 +16,9 @@ use crate::player::{AudioBackend, PlayerEngine, RodioBackend};
 /// How often progress snapshots are published while playing.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often the system default output device is checked for changes.
+const OUTPUT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Runs the daemon using the default `rodio` audio backend.
 pub fn run(socket_path: &Path) -> Result<()> {
     let backend = RodioBackend::open_default()?;
@@ -40,13 +43,22 @@ pub fn run_with_backend<B: AudioBackend + 'static>(socket_path: &Path, backend: 
     let watcher_subs = Arc::clone(&subscribers);
     let watcher = thread::spawn(move || {
         let mut last_progress = Instant::now();
+        let mut last_output_check = Instant::now();
         while watcher_running.load(Ordering::Relaxed) {
             let line = match watcher_engine.lock() {
                 Ok(mut guard) => {
                     let changed = guard.tick();
+                    // Follow the system default output (e.g. when headphones
+                    // are plugged in or selected in the sound settings).
+                    let output_changed = if last_output_check.elapsed() >= OUTPUT_CHECK_INTERVAL {
+                        last_output_check = Instant::now();
+                        guard.refresh_output()
+                    } else {
+                        false
+                    };
                     let playing = guard.queue().state() == PlaybackState::Playing;
                     let progress_due = playing && last_progress.elapsed() >= PROGRESS_INTERVAL;
-                    if changed || progress_due {
+                    if changed || output_changed || progress_due {
                         Some(guard.snapshot().to_wire())
                     } else {
                         None

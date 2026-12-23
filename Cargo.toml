@@ -9,5 +9,8 @@ edition = "2024"
 [workspace.dependencies]
 reer-core = { path = "crates/reer-core" }
 rodio = "0.23"
+# Enable CPAL's PulseAudio backend so `default_output_device()` follows the
+# system default sink (PipeWire/PulseAudio) instead of ALSA's fixed "default".
+cpal = { version = "0.18", features = ["pulseaudio"] }
 lofty = "0.25"
 zbus = "5.19"
