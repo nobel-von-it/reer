@@ -9,3 +9,4 @@ rodio.workspace = true
 cpal.workspace = true
 lofty.workspace = true
 zbus.workspace = true
+rtrb = "0.3"

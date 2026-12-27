@@ -2,7 +2,7 @@
 //!
 //! Desktop shells such as Noctalia expose their media controls through MPRIS.
 //! `reerd` owns the playback state, so it publishes a read/write MPRIS view of
-//! the running [`PlayerEngine`] and translates MPRIS method calls back into
+//! the running player engine and translates MPRIS method calls back into
 //! protocol [`Command`]s.
 //!
 //! The service is best-effort: when no session bus is available (CI, headless
@@ -10,18 +10,17 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use reer_core::protocol::{Command, Response};
+use reer_core::protocol::Command;
 use reer_core::queue::PlaybackState;
 use reer_core::status::StatusSnapshot;
 use zbus::blocking::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-
-use crate::player::{AudioBackend, PlayerEngine};
 
 /// Well-known bus name used for MPRIS discovery.
 pub const BUS_NAME: &str = "org.mpris.MediaPlayer2.reer";
@@ -32,43 +31,18 @@ pub const OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const NO_TRACK_PATH: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
 
-/// How often the service checks for state changes that need a property signal.
-const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
-
 /// Playback operations the MPRIS interfaces need from the daemon.
 pub trait MprisController: Send + Sync + 'static {
     fn snapshot(&self) -> StatusSnapshot;
+    /// Stores the newest snapshot pushed by the daemon actor.
+    ///
+    /// Controllers that read live state (rather than a cache) can ignore this.
+    fn set_snapshot(&self, _snapshot: StatusSnapshot) {}
     fn execute(&self, command: Command) -> Result<(), String>;
     fn seek_to(&self, position: Duration) -> Result<(), String>;
 }
 
-impl<B: AudioBackend + 'static> MprisController for Arc<Mutex<PlayerEngine<B>>> {
-    fn snapshot(&self) -> StatusSnapshot {
-        match self.lock() {
-            Ok(engine) => engine.snapshot(),
-            Err(_) => empty_snapshot(),
-        }
-    }
-
-    fn execute(&self, command: Command) -> Result<(), String> {
-        let mut engine = self
-            .lock()
-            .map_err(|_| "internal engine lock poisoned".to_string())?;
-        match engine.execute(command) {
-            Response::Ok(_) => Ok(()),
-            Response::Err(err) => Err(err),
-        }
-    }
-
-    fn seek_to(&self, position: Duration) -> Result<(), String> {
-        let mut engine = self
-            .lock()
-            .map_err(|_| "internal engine lock poisoned".to_string())?;
-        engine.seek(position).map_err(|err| err.to_string())
-    }
-}
-
-fn empty_snapshot() -> StatusSnapshot {
+pub(crate) fn empty_snapshot() -> StatusSnapshot {
     StatusSnapshot {
         state: PlaybackState::Stopped,
         volume: 0,
@@ -79,29 +53,46 @@ fn empty_snapshot() -> StatusSnapshot {
         duration_ms: None,
         title: None,
         artist: None,
+        queue_version: None,
     }
 }
 
 /// Starts the MPRIS service on a dedicated thread.
 ///
-/// The returned handle exits once `running` becomes `false`. Connection or
-/// name-registration failures are logged and do not stop the daemon.
-pub fn spawn<C>(controller: C, running: Arc<AtomicBool>) -> JoinHandle<()>
+/// Snapshots arrive on `snapshots` (pushed by the daemon actor on real state
+/// changes); the thread blocks on that channel while idle. It exits when the
+/// channel closes or `running` becomes `false`. Connection or
+/// name-registration failures are logged and do not stop the daemon. Returns
+/// `None` if the thread could not be spawned.
+pub fn spawn<C>(
+    controller: C,
+    snapshots: Receiver<StatusSnapshot>,
+    running: Arc<AtomicBool>,
+) -> Option<JoinHandle<()>>
 where
     C: MprisController,
 {
     let controller: Arc<dyn MprisController> = Arc::new(controller);
-    thread::Builder::new()
+    match thread::Builder::new()
         .name("reer-mpris".into())
         .spawn(move || {
-            if let Err(err) = serve(controller, &running) {
+            if let Err(err) = serve(controller, snapshots, &running) {
                 eprintln!("reerd: MPRIS service unavailable: {err}");
             }
-        })
-        .expect("failed to spawn MPRIS thread")
+        }) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("reerd: failed to spawn MPRIS thread: {err}");
+            None
+        }
+    }
 }
 
-fn serve(controller: Arc<dyn MprisController>, running: &AtomicBool) -> zbus::Result<()> {
+fn serve(
+    controller: Arc<dyn MprisController>,
+    snapshots: Receiver<StatusSnapshot>,
+    running: &AtomicBool,
+) -> zbus::Result<()> {
     let connection = Connection::session()?;
 
     let root = MediaPlayer2;
@@ -114,15 +105,19 @@ fn serve(controller: Arc<dyn MprisController>, running: &AtomicBool) -> zbus::Re
 
     let mut previous: Option<MediaState> = None;
     while running.load(Ordering::Relaxed) {
-        let snapshot = controller.snapshot();
+        let Ok(snapshot) = snapshots.recv() else {
+            break;
+        };
+        controller.set_snapshot(snapshot.clone());
         let state = MediaState::from(&snapshot);
         if previous.as_ref() != Some(&state) {
-            if previous.is_some() {
-                emit_properties_changed(&connection, &snapshot)?;
+            if previous.is_some()
+                && let Err(err) = emit_properties_changed(&connection, &snapshot)
+            {
+                eprintln!("reerd: failed to emit MPRIS PropertiesChanged: {err}");
             }
             previous = Some(state);
         }
-        thread::sleep(PUBLISH_INTERVAL);
     }
 
     Ok(())
@@ -229,7 +224,13 @@ fn current_track_id(snapshot: &StatusSnapshot) -> OwnedObjectPath {
 }
 
 fn no_track_id() -> OwnedObjectPath {
-    OwnedObjectPath::try_from(NO_TRACK_PATH).expect("valid no-track object path")
+    match OwnedObjectPath::try_from(NO_TRACK_PATH) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("reerd: invalid built-in MPRIS track path: {err}");
+            OwnedObjectPath::default()
+        }
+    }
 }
 
 fn build_metadata(snapshot: &StatusSnapshot) -> HashMap<String, OwnedValue> {
@@ -286,11 +287,23 @@ fn track_title(snapshot: &StatusSnapshot) -> Option<String> {
 }
 
 fn owned_string(value: String) -> OwnedValue {
-    OwnedValue::try_from(Value::from(value)).expect("a string is a valid D-Bus value")
+    match OwnedValue::try_from(Value::from(value)) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("reerd: failed to convert MPRIS string value: {err}");
+            OwnedValue::from(0i32)
+        }
+    }
 }
 
 fn owned_string_array(values: Vec<String>) -> OwnedValue {
-    OwnedValue::try_from(Value::from(values)).expect("a string array is a valid D-Bus value")
+    match OwnedValue::try_from(Value::from(values)) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("reerd: failed to convert MPRIS string array value: {err}");
+            OwnedValue::from(0i32)
+        }
+    }
 }
 
 /// Converts a filesystem path to a `file://` URI.
@@ -546,6 +559,8 @@ fn clamp_to_duration(position_us: i64, snapshot: &StatusSnapshot) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn snapshot() -> StatusSnapshot {
@@ -559,6 +574,7 @@ mod tests {
             duration_ms: Some(180_000),
             title: Some("My Song".to_string()),
             artist: Some("The Artist".to_string()),
+            queue_version: None,
         }
     }
 
@@ -650,6 +666,57 @@ mod tests {
             file_url("/music/Artist & Song #1.flac"),
             "file:///music/Artist%20%26%20Song%20%231.flac"
         );
+    }
+
+    #[test]
+    fn mpris_progress_updates_cache_without_properties_changed_spam() {
+        struct CachedController {
+            cache: Mutex<StatusSnapshot>,
+        }
+
+        impl MprisController for CachedController {
+            fn snapshot(&self) -> StatusSnapshot {
+                self.cache.lock().unwrap().clone()
+            }
+
+            fn set_snapshot(&self, snapshot: StatusSnapshot) {
+                *self.cache.lock().unwrap() = snapshot;
+            }
+
+            fn execute(&self, _command: Command) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn seek_to(&self, _position: Duration) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let controller = CachedController {
+            cache: Mutex::new(empty_snapshot()),
+        };
+        let mut properties_changed = 0usize;
+        let mut previous: Option<MediaState> = None;
+
+        for elapsed_ms in [1_000u64, 1_500, 2_000, 2_500, 3_000] {
+            let mut snap = snapshot();
+            snap.elapsed_ms = Some(elapsed_ms);
+            controller.set_snapshot(snap.clone());
+
+            // Mirror serve(): emit only on MediaState changes.
+            let state = MediaState::from(&snap);
+            if previous.as_ref() != Some(&state) {
+                if previous.is_some() {
+                    properties_changed += 1;
+                }
+                previous = Some(state);
+            }
+        }
+
+        // Position follows the latest progress snapshot...
+        assert_eq!(controller.snapshot().elapsed_ms, Some(3_000));
+        // ...but elapsed-only updates produce no PropertiesChanged signals.
+        assert_eq!(properties_changed, 0);
     }
 
     #[test]

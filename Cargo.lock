@@ -4334,7 +4334,6 @@ version = "0.1.0"
 name = "reer-gui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-channel 1.9.0",
  "gpui",
  "gpui_platform",
@@ -4350,6 +4349,7 @@ dependencies = [
  "lofty",
  "reer-core",
  "rodio",
+ "rtrb",
  "zbus 5.19.0",
 ]
 
