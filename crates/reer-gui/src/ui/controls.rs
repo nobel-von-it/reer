@@ -3,14 +3,24 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, Window, div,
-    prelude::*, px, relative, text,
+    App, Bounds, ClickEvent, IntoElement, ParentElement, Pixels, RenderOnce, ScrollDelta, Window,
+    div, prelude::*, px, relative, text,
 };
 use reer_core::protocol::{Command, DEFAULT_VOLUME_STEP};
 use reer_core::queue::PlaybackState;
 use reer_core::status::StatusSnapshot;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, Spacing};
+
+/// Computes a 0..=100 volume percentage from a click offset inside a slider of
+/// `width` pixels.
+pub fn volume_percent_from_offset(offset_x: Pixels, width: Pixels) -> u8 {
+    if width <= px(0.0) {
+        return 0;
+    }
+    let fraction = (offset_x / width).clamp(0.0, 1.0);
+    (fraction * 100.0).round().clamp(0.0, 100.0) as u8
+}
 
 /// Callback used by the controls to send a command to the daemon.
 pub type CommandAction = Rc<dyn Fn(Command, &mut Window, &mut App)>;
@@ -40,6 +50,7 @@ impl ControlsBar {
 impl RenderOnce for ControlsBar {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let palette = Palette::default();
+        let spacing = Spacing::default();
         let status_color = if self.connected {
             palette.accent
         } else {
@@ -194,31 +205,90 @@ impl RenderOnce for ControlsBar {
                 },
             );
 
+        let track_path = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.track.clone());
         let volume_fill = (f32::from(volume) / 100.0).clamp(0.0, 1.0);
+        let vol_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let vol_click_bounds = vol_bounds.clone();
+        let vol_click_command = self.on_command.clone();
+        let vol_scroll_command = self.on_command.clone();
         let volume_slider = div()
             .relative()
             .w_40()
-            .h(px(4.0))
-            .rounded_full()
-            .bg(palette.bg)
+            .h(px(12.0))
+            .on_children_prepainted(
+                move |children: Vec<Bounds<Pixels>>, _window: &mut Window, _cx: &mut App| {
+                    if let Some(bounds) = children.last() {
+                        vol_bounds.set(Some(*bounds));
+                    }
+                },
+            )
+            .id("volume-slider")
+            .cursor_pointer()
+            .on_scroll(
+                move |event: &gpui::ScrollEvent, window: &mut Window, cx: &mut App| {
+                    let y = match event.delta {
+                        ScrollDelta::Lines(point) => point.y,
+                        ScrollDelta::Pixels(point) => point.y / px(1.0),
+                    };
+                    if y > 0.0 {
+                        vol_scroll_command(Command::VolumeUp(DEFAULT_VOLUME_STEP), window, cx);
+                    } else if y < 0.0 {
+                        vol_scroll_command(Command::VolumeDown(DEFAULT_VOLUME_STEP), window, cx);
+                    }
+                },
+            )
             .child(
                 div()
                     .absolute()
-                    .top_0()
+                    .top(px(4.0))
                     .left_0()
-                    .h_full()
+                    .right_0()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(palette.bg),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.0))
+                    .left_0()
+                    .h(px(4.0))
                     .w(relative(volume_fill))
                     .rounded_full()
                     .bg(palette.muted_text),
+            )
+            .child(
+                div()
+                    .id("volume-hit")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .on_click(
+                        move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                            let Some(bounds) = vol_click_bounds.get() else {
+                                return;
+                            };
+                            if bounds.size.width <= px(0.0) {
+                                return;
+                            }
+                            let offset = event.position().x - bounds.origin.x;
+                            let volume = volume_percent_from_offset(offset, bounds.size.width);
+                            vol_click_command(Command::SetVolume(volume), window, cx);
+                        },
+                    ),
             );
 
         div()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(px(spacing.medium))
             .w_full()
-            .px_3()
-            .py_2()
+            .px(px(spacing.large))
+            .py(px(spacing.medium))
             .bg(palette.surface)
             .text_color(palette.muted_text)
             .child(
@@ -226,7 +296,7 @@ impl RenderOnce for ControlsBar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_3()
+                    .gap(px(spacing.medium))
                     .child(prev_btn)
                     .child(play_pause_btn)
                     .child(next_btn)
@@ -237,8 +307,24 @@ impl RenderOnce for ControlsBar {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(div().text_color(status_color).child(text!(track_text)))
+                    .min_w_0()
+                    .gap(px(spacing.small))
+                    .child(
+                        div()
+                            .text_lg()
+                            .text_color(status_color)
+                            .text_ellipsis()
+                            .child(text!(track_text)),
+                    )
+                    .when_some(track_path, |this, path| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted_text)
+                                .text_ellipsis()
+                                .child(text!(path)),
+                        )
+                    })
                     .child(
                         div()
                             .text_sm()
@@ -251,8 +337,8 @@ impl RenderOnce for ControlsBar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_3()
-                    .child(div().flex_1().child(progress_bar))
+                    .gap(px(spacing.medium))
+                    .child(div().flex_1().min_w_0().child(progress_bar))
                     .child(
                         div()
                             .text_sm()
@@ -265,7 +351,7 @@ impl RenderOnce for ControlsBar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap(px(spacing.small))
                     .child(vol_down_btn)
                     .child(volume_slider)
                     .child(vol_up_btn),
@@ -289,6 +375,7 @@ fn command_button(
         .text_color(foreground)
         .rounded(px(4.0))
         .cursor_pointer()
+        .hover(|style| style.opacity(0.8))
         .on_click(move |_, window, cx| on_command(command.clone(), window, cx))
 }
 
@@ -340,6 +427,7 @@ mod tests {
             duration_ms: Some(225_000),
             title: Some("Song".into()),
             artist: Some("Artist".into()),
+            queue_version: None,
         }
     }
 
@@ -349,6 +437,17 @@ mod tests {
         assert_eq!(format_time(Some(225_000)), "03:45");
         assert_eq!(format_time(Some(3_600_000)), "60:00");
         assert_eq!(format_time(None), "--:--");
+    }
+
+    #[test]
+    fn computes_volume_percent_from_click_offset() {
+        assert_eq!(volume_percent_from_offset(px(0.0), px(200.0)), 0);
+        assert_eq!(volume_percent_from_offset(px(100.0), px(200.0)), 50);
+        assert_eq!(volume_percent_from_offset(px(200.0), px(200.0)), 100);
+        assert_eq!(volume_percent_from_offset(px(-10.0), px(200.0)), 0);
+        assert_eq!(volume_percent_from_offset(px(250.0), px(200.0)), 100);
+        assert_eq!(volume_percent_from_offset(px(10.0), px(0.0)), 0);
+        assert_eq!(volume_percent_from_offset(px(125.0), px(200.0)), 63);
     }
 
     #[test]

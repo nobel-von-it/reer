@@ -25,6 +25,16 @@ pub struct Spacing {
     pub large: f32,
 }
 
+impl Default for Spacing {
+    fn default() -> Self {
+        Self {
+            small: 6.0,
+            medium: 12.0,
+            large: 16.0,
+        }
+    }
+}
+
 /// Default palette colors using gpui's `rgba()` helper.
 /// Mapped from the Melancholy Palette CSS variables (@bg, @dark_grey, @cyan, etc.).
 impl Default for Palette {

@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    App, FocusHandle, IntoElement, ParentElement, RenderOnce, Window, div, prelude::*, px, text,
+    App, ClickEvent, FocusHandle, IntoElement, ParentElement, RenderOnce, UniformListScrollHandle,
+    Window, div, prelude::*, px, text, uniform_list,
 };
 
 use crate::theme::Palette;
@@ -14,6 +16,8 @@ use crate::theme::Palette;
 pub struct QueueEntry {
     pub raw_path: PathBuf,
     pub display_name: String,
+    /// Precomputed lowercase `display_name + raw_path` for filtering.
+    pub search_key: String,
 }
 
 impl QueueEntry {
@@ -23,9 +27,11 @@ impl QueueEntry {
             .or_else(|| raw_path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| raw_path.display().to_string());
+        let search_key = format!("{} {}", display_name, raw_path.display()).to_lowercase();
         Self {
             raw_path,
             display_name,
+            search_key,
         }
     }
 
@@ -36,43 +42,137 @@ impl QueueEntry {
         Some(Self::new(PathBuf::from(path)))
     }
 
-    fn matches(&self, query: &str) -> bool {
-        if query.is_empty() {
-            return true;
-        }
-        let query = query.to_lowercase();
-        self.display_name.to_lowercase().contains(&query)
-            || self
-                .raw_path
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(&query)
+    fn matches(&self, lowercase_query: &str) -> bool {
+        lowercase_query.is_empty() || self.search_key.contains(lowercase_query)
     }
 }
 
 /// Returns original queue indices matching `query` (case-insensitive substring
 /// search over both the display name and the raw path).
 pub fn filtered_indices(entries: &[QueueEntry], query: &str) -> Vec<usize> {
-    let query = query.trim();
+    let query = query.trim().to_lowercase();
     entries
         .iter()
         .enumerate()
-        .filter_map(|(index, entry)| entry.matches(query).then_some(index))
+        .filter_map(|(index, entry)| entry.matches(&query).then_some(index))
         .collect()
+}
+
+/// Mapping from filtered positions to original queue indices.
+///
+/// With an empty filter this is the identity mapping and allocates nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterMapping {
+    Identity { len: usize },
+    Filtered(Arc<[usize]>),
+}
+
+impl FilterMapping {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Identity { len } => *len,
+            Self::Filtered(indices) => indices.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Original queue index at filtered position `position`.
+    pub fn get(&self, position: usize) -> Option<usize> {
+        match self {
+            Self::Identity { len } => (position < *len).then_some(position),
+            Self::Filtered(indices) => indices.get(position).copied(),
+        }
+    }
+
+    /// Filtered position of original index `index`, if visible.
+    pub fn position_of(&self, index: usize) -> Option<usize> {
+        match self {
+            Self::Identity { len } => (index < *len).then_some(index),
+            Self::Filtered(indices) => indices.binary_search(&index).ok(),
+        }
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.position_of(index).is_some()
+    }
+}
+
+/// Cached filter result for a queue snapshot.
+///
+/// Recomputed only when the queue or the filter query changes; repeated
+/// `filtered()` calls return the same mapping.
+pub struct FilterCache {
+    queue: Arc<[QueueEntry]>,
+    query: String,
+    filtered: FilterMapping,
+}
+
+impl Default for FilterCache {
+    fn default() -> Self {
+        Self::new(Arc::from([]), "")
+    }
+}
+
+impl FilterCache {
+    pub fn new(queue: Arc<[QueueEntry]>, query: &str) -> Self {
+        let filtered = compute_mapping(&queue, query);
+        Self {
+            queue,
+            query: query.to_string(),
+            filtered,
+        }
+    }
+
+    pub fn set_queue(&mut self, queue: Arc<[QueueEntry]>) {
+        self.queue = queue;
+        self.recompute();
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.to_string();
+            self.recompute();
+        }
+    }
+
+    pub fn queue(&self) -> Arc<[QueueEntry]> {
+        Arc::clone(&self.queue)
+    }
+
+    pub fn filtered(&self) -> FilterMapping {
+        self.filtered.clone()
+    }
+
+    fn recompute(&mut self) {
+        self.filtered = compute_mapping(&self.queue, &self.query);
+    }
+}
+
+fn compute_mapping(queue: &[QueueEntry], query: &str) -> FilterMapping {
+    if query.trim().is_empty() {
+        FilterMapping::Identity { len: queue.len() }
+    } else {
+        FilterMapping::Filtered(Arc::from(filtered_indices(queue, query).as_slice()))
+    }
 }
 
 /// Callback invoked for a queue row, always with the **original** queue index.
 pub type QueueIndexAction = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// Stateless queue list.  All state lives in the parent view; this component
-/// only renders the visible subset and forwards the original indices back.
+/// Stateless virtualized queue list. All state lives in the parent view; this
+/// component only renders the visible subset and forwards the original indices
+/// back to the parent.
 #[derive(gpui::IntoElement)]
 pub struct QueueView {
-    entries: Vec<QueueEntry>,
-    filtered: Vec<usize>,
+    entries: Arc<[QueueEntry]>,
+    filtered: FilterMapping,
     selected: Option<usize>,
     current: Option<usize>,
     focus_handle: FocusHandle,
+    scroll_handle: UniformListScrollHandle,
     on_select: QueueIndexAction,
     on_play: QueueIndexAction,
     on_remove: QueueIndexAction,
@@ -81,11 +181,12 @@ pub struct QueueView {
 impl QueueView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        entries: Vec<QueueEntry>,
-        filtered: Vec<usize>,
+        entries: Arc<[QueueEntry]>,
+        filtered: FilterMapping,
         selected: Option<usize>,
         current: Option<usize>,
         focus_handle: FocusHandle,
+        scroll_handle: UniformListScrollHandle,
         on_select: QueueIndexAction,
         on_play: QueueIndexAction,
         on_remove: QueueIndexAction,
@@ -96,6 +197,7 @@ impl QueueView {
             selected,
             current,
             focus_handle,
+            scroll_handle,
             on_select,
             on_play,
             on_remove,
@@ -106,124 +208,149 @@ impl QueueView {
 impl RenderOnce for QueueView {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let palette = Palette::default();
+        let QueueView {
+            entries,
+            filtered,
+            selected,
+            current,
+            focus_handle,
+            scroll_handle,
+            on_select,
+            on_play,
+            on_remove,
+        } = self;
 
-        let mut list = div()
-            .id("queue-list")
+        let content = if entries.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .py_8()
+                .text_color(palette.muted_text)
+                .child(text!("Очередь пуста — перетащите файлы или нажмите Add"))
+                .into_any_element()
+        } else if filtered.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .py_8()
+                .text_color(palette.muted_text)
+                .child(text!("Ничего не найдено"))
+                .into_any_element()
+        } else {
+            uniform_list("queue-list", filtered.len(), move |range, _window, _cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for position in range {
+                    let Some(index) = filtered.get(position) else {
+                        continue;
+                    };
+                    let Some(entry) = entries.get(index) else {
+                        continue;
+                    };
+                    let is_selected = selected == Some(index);
+                    let is_current = current == Some(index);
+
+                    let on_select = on_select.clone();
+                    let on_play = on_play.clone();
+                    let on_remove = on_remove.clone();
+
+                    let row = div()
+                        .id(("queue-row", index))
+                        .group("queue-row")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .when(is_selected, |style| style.bg(palette.surface))
+                        .hover(|style| style.bg(palette.surface))
+                        .on_click(
+                            move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                on_select(index, window, cx);
+                                if event.click_count() >= 2 {
+                                    on_play(index, window, cx);
+                                }
+                            },
+                        )
+                        .child(
+                            div()
+                                .w(px(36.0))
+                                .flex_none()
+                                .text_sm()
+                                .text_color(palette.muted_text)
+                                .child(text!(format!("{}", index + 1))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .when(is_current, |style| style.text_color(palette.accent))
+                                        .child(text!(entry.display_name.clone()))
+                                        .text_ellipsis(),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(palette.muted_text)
+                                        .text_ellipsis()
+                                        .child(text!(entry.raw_path.display().to_string())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("queue-remove", index))
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(3.0))
+                                .text_color(palette.error)
+                                .invisible()
+                                .group_hover("queue-row", |style| style.visible())
+                                .hover(|style| style.bg(palette.bg))
+                                .child(text!("✕"))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_remove(index, window, cx);
+                                }),
+                        );
+
+                    rows.push(row);
+                }
+                rows
+            })
+            .track_scroll(&scroll_handle)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .into_any_element()
+        };
+
+        div()
+            .id("queue-root")
             .flex()
             .flex_col()
-            .gap_1()
             .flex_1()
+            .min_h_0()
             .w_full()
             .p_2()
-            .overflow_y_scroll()
-            .track_focus(&self.focus_handle)
+            .track_focus(&focus_handle)
             .key_context("Queue")
-            .on_mouse_down(gpui::MouseButton::Left, {
-                let focus_handle = self.focus_handle.clone();
-                move |_, window, cx| window.focus(&focus_handle, cx)
-            });
-
-        if self.entries.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .py_8()
-                    .text_color(palette.muted_text)
-                    .child(text!("Очередь пуста — перетащите файлы или нажмите Add")),
-            );
-        } else if self.filtered.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py_8()
-                    .text_color(palette.muted_text)
-                    .child(text!("Ничего не найдено")),
-            );
-        } else {
-            for &index in &self.filtered {
-                let entry = &self.entries[index];
-                let is_selected = self.selected == Some(index);
-                let is_current = self.current == Some(index);
-
-                let on_select = self.on_select.clone();
-                let on_play = self.on_play.clone();
-                let on_remove = self.on_remove.clone();
-
-                let row = div()
-                    .id(("queue-row", index))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .when(is_selected, |style| style.bg(palette.surface))
-                    .hover(|style| style.bg(palette.surface))
-                    .on_click(move |_, window, cx| {
-                        on_select(index, window, cx);
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .when(is_current, |style| style.text_color(palette.accent))
-                                    .child(text!(entry.display_name.clone()))
-                                    .text_ellipsis(),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.muted_text)
-                                    .text_ellipsis()
-                                    .child(text!(entry.raw_path.display().to_string())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("queue-play", index))
-                            .px_2()
-                            .py_1()
-                            .rounded(px(3.0))
-                            .text_color(palette.accent)
-                            .child(text!("▶"))
-                            .hover(|style| style.bg(palette.bg))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_play(index, window, cx);
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("queue-remove", index))
-                            .px_2()
-                            .py_1()
-                            .rounded(px(3.0))
-                            .text_color(palette.error)
-                            .child(text!("✕"))
-                            .hover(|style| style.bg(palette.bg))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                on_remove(index, window, cx);
-                            }),
-                    );
-
-                list = list.child(row);
-            }
-        }
-
-        list
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus_handle, cx)
+            })
+            .child(content)
     }
 }
 
@@ -271,6 +398,34 @@ mod tests {
         // Matches the raw path even when the display name does not contain it.
         assert_eq!(filtered_indices(&entries, "other"), vec![2]);
         assert_eq!(filtered_indices(&entries, "no-match"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn gui_filter_cache_and_original_index_mapping() {
+        let entries: Arc<[QueueEntry]> = (0..1000)
+            .map(|i| entry(&format!("/music/track_{i:03}.flac")))
+            .collect::<Vec<_>>()
+            .into();
+        let cache = FilterCache::new(Arc::clone(&entries), "track_042");
+        assert_eq!(cache.filtered().get(0), Some(42));
+        assert_eq!(cache.filtered().len(), 1);
+        // No queue/query change: the same Arc is handed out again.
+        let FilterMapping::Filtered(first) = cache.filtered() else {
+            panic!("expected Filtered mapping");
+        };
+        let FilterMapping::Filtered(second) = cache.filtered() else {
+            panic!("expected Filtered mapping");
+        };
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Empty query: identity mapping without allocating indices.
+        let identity_cache = FilterCache::new(entries, "");
+        assert_eq!(
+            identity_cache.filtered(),
+            FilterMapping::Identity { len: 1000 }
+        );
+        assert_eq!(identity_cache.filtered().get(999), Some(999));
+        assert_eq!(identity_cache.filtered().get(1000), None);
     }
 
     #[test]

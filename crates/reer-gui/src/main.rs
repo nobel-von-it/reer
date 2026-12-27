@@ -2,11 +2,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    PathPromptOptions, Render, Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
-    text,
+    PathPromptOptions, Render, ScrollStrategy, UniformListScrollHandle, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size, text,
 };
 use reer_core::client;
 use reer_core::protocol::{Command, DEFAULT_VOLUME_STEP, Response};
@@ -15,7 +16,7 @@ use reer_core::status::StatusSnapshot;
 use reer_gui::state::{self, PlayerEvent};
 use reer_gui::ui::controls::CommandAction;
 use reer_gui::ui::filter::{self as filter_actions, FilterInput};
-use reer_gui::ui::queue::{QueueEntry, QueueIndexAction, QueueView, filtered_indices};
+use reer_gui::ui::queue::{FilterCache, FilterMapping, QueueEntry, QueueIndexAction, QueueView};
 use reer_gui::{ControlsBar, Palette, keybindings};
 
 struct PlayerWindow {
@@ -25,13 +26,21 @@ struct PlayerWindow {
     connected: bool,
     socket_path: PathBuf,
 
-    queue: Vec<QueueEntry>,
+    queue: Arc<[QueueEntry]>,
+    filter_cache: FilterCache,
+    last_queue_version: Option<u64>,
+    queue_request_generation: state::GenerationTracker,
+    queue_refresh_single_flight: state::SingleFlight,
+    command_queue: state::CommandQueueHandle,
+    last_window_title: Option<String>,
     selected_index: Option<usize>,
     filter_query: String,
     filter_active: bool,
 
     queue_focus: FocusHandle,
+    queue_scroll: UniformListScrollHandle,
     filter_input: Entity<FilterInput>,
+    _listener_guard: state::SocketListenerGuard,
 }
 
 impl PlayerWindow {
@@ -43,31 +52,42 @@ impl PlayerWindow {
             let query = input.read(cx).text().to_string();
             if this.filter_query != query {
                 this.filter_query = query;
+                let query = this.filter_query.clone();
+                this.filter_cache.set_query(&query);
                 this.ensure_selection_visible();
                 cx.notify();
             }
         })
         .detach();
 
-        let events = state::spawn_socket_listener_at(socket_path.clone());
+        let (snapshots, listener_guard) = state::spawn_socket_listener_at(socket_path.clone());
 
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
+            while snapshots.recv_wake().await.is_ok() {
+                let Some(update) = snapshots.take_update() else {
+                    continue;
+                };
                 let updated = this.update(cx, |window, cx| {
-                    match event {
-                        PlayerEvent::Snapshot(snapshot) => {
-                            let total_changed = window.queue.len() != snapshot.total;
-                            window.snapshot = Some(snapshot);
-                            window.last_error = None;
-                            window.connected = true;
-                            if total_changed {
-                                window.refresh_queue(cx);
-                            }
+                    if update.connected {
+                        window.connected = true;
+                        window.last_error = None;
+                    }
+                    if let Some(snapshot) = update.snapshot {
+                        let needs_queue_refresh = state::queue_needs_refresh(
+                            window.snapshot.as_ref(),
+                            &snapshot,
+                            window.last_queue_version,
+                        );
+                        window.snapshot = Some(snapshot);
+                        // Progress snapshots must not clear the error banner.
+                        window.connected = true;
+                        if needs_queue_refresh {
+                            window.refresh_queue(cx);
                         }
-                        PlayerEvent::Disconnected(reason) => {
-                            window.connected = false;
-                            window.last_error = Some(reason);
-                        }
+                    }
+                    if let Some(reason) = update.disconnected {
+                        window.connected = false;
+                        window.last_error = Some(reason);
                     }
                     cx.notify();
                 });
@@ -80,22 +100,75 @@ impl PlayerWindow {
         })
         .detach();
 
+        let (result_tx, result_rx) = async_channel::unbounded::<Option<String>>();
+        let command_queue = state::spawn_command_worker(socket_path.clone(), result_tx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(result) = result_rx.recv().await {
+                let updated = this.update(cx, |window, cx| {
+                    match result {
+                        Some(error) => window.last_error = Some(error),
+                        None => {
+                            window.last_error =
+                                PlayerEvent::CommandSucceeded.next_error(&window.last_error)
+                        }
+                    }
+                    // With queue versions, the subscribe snapshot that follows
+                    // a mutating command triggers any needed reload; only fall
+                    // back to an explicit List for older daemons.
+                    let version_known = window
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| snapshot.queue_version.is_some());
+                    if !version_known {
+                        window.refresh_queue(cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
             palette: Palette::default(),
             snapshot: None,
             last_error: Some("connecting to reerd…".to_string()),
             connected: false,
             socket_path,
-            queue: Vec::new(),
+            queue: Arc::default(),
+            filter_cache: FilterCache::default(),
+            last_queue_version: None,
+            queue_request_generation: state::GenerationTracker::default(),
+            queue_refresh_single_flight: state::SingleFlight::default(),
+            command_queue,
+            last_window_title: None,
             selected_index: None,
             filter_query: String::new(),
             filter_active: false,
             queue_focus,
+            queue_scroll: UniformListScrollHandle::new(),
             filter_input,
+            _listener_guard: listener_guard,
         }
     }
 
     fn refresh_queue(&mut self, cx: &mut Context<Self>) {
+        if !self.queue_refresh_single_flight.begin() {
+            // A List request is already running; SingleFlight remembers that
+            // one rerun is wanted after it finishes.
+            return;
+        }
+        self.start_queue_refresh(cx);
+    }
+
+    fn start_queue_refresh(&mut self, cx: &mut Context<Self>) {
+        let generation = self.queue_request_generation.begin();
+        let requested_version = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.queue_version);
         let socket_path = self.socket_path.clone();
 
         cx.spawn(async move |this, cx| {
@@ -105,12 +178,25 @@ impl PlayerWindow {
                 .await;
 
             this.update(cx, |window, cx| {
+                let is_current = window.queue_request_generation.is_current(generation);
+                let rerun = window.queue_refresh_single_flight.finish();
+                if !is_current {
+                    // A newer List request superseded this one.
+                    if rerun {
+                        window.start_queue_refresh(cx);
+                    }
+                    return;
+                }
                 match result {
                     Ok(Response::Ok(lines)) => {
-                        window.queue = lines
+                        let queue: Arc<[QueueEntry]> = lines
                             .iter()
                             .filter_map(|line| QueueEntry::from_list_line(line))
-                            .collect();
+                            .collect::<Vec<_>>()
+                            .into();
+                        window.queue = Arc::clone(&queue);
+                        window.filter_cache.set_queue(queue);
+                        window.last_queue_version = requested_version;
 
                         if window
                             .selected_index
@@ -134,6 +220,9 @@ impl PlayerWindow {
                         window.last_error = Some(error.to_string());
                     }
                 }
+                if rerun {
+                    window.start_queue_refresh(cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -145,39 +234,12 @@ impl PlayerWindow {
         self.send_commands(vec![command], cx);
     }
 
-    fn send_commands(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) {
+    fn send_commands(&mut self, commands: Vec<Command>, _cx: &mut Context<Self>) {
         if commands.is_empty() {
             return;
         }
-
-        let socket_path = self.socket_path.clone();
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut last_error = None;
-                    for command in commands {
-                        match client::send_command(&socket_path, &command) {
-                            Ok(Response::Err(message)) => last_error = Some(message),
-                            Err(error) => last_error = Some(error.to_string()),
-                            Ok(Response::Ok(_)) => {}
-                        }
-                    }
-                    last_error
-                })
-                .await;
-
-            this.update(cx, |window, cx| {
-                if let Some(error) = result {
-                    window.last_error = Some(error);
-                }
-                window.refresh_queue(cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        // FIFO worker: commands always reach the daemon in enqueue order.
+        let _ = self.command_queue.enqueue(commands);
     }
 
     fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -220,43 +282,47 @@ impl PlayerWindow {
     }
 
     fn ensure_selection_visible(&mut self) {
-        let filtered = filtered_indices(&self.queue, &self.filter_query);
+        let filtered = self.filter_cache.filtered();
         if filtered.is_empty() {
             self.selected_index = None;
             return;
         }
         if !self
             .selected_index
-            .is_some_and(|index| filtered.contains(&index))
+            .is_some_and(|index| filtered.contains(index))
         {
-            self.selected_index = Some(filtered[0]);
+            self.selected_index = filtered.get(0);
         }
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        filtered_indices(&self.queue, &self.filter_query)
+    fn visible_indices(&self) -> FilterMapping {
+        self.filter_cache.filtered()
     }
 
     fn move_selection(&mut self, delta: isize) {
         let filtered = self.visible_indices();
-        if filtered.is_empty() {
-            self.selected_index = None;
-            return;
-        }
+        self.selected_index = state::move_selection(self.selected_index, &filtered, delta);
+        self.scroll_to_selected();
+    }
 
-        let position = self
+    fn scroll_to_selected(&self) {
+        let filtered = self.visible_indices();
+        if let Some(position) = self
             .selected_index
-            .and_then(|index| filtered.iter().position(|candidate| *candidate == index));
+            .and_then(|index| filtered.position_of(index))
+        {
+            self.queue_scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
+        }
+    }
 
-        let next = match position {
-            Some(position) => {
-                let target = (position as isize + delta).clamp(0, filtered.len() as isize - 1);
-                target as usize
-            }
-            None if delta > 0 => 0,
-            None => filtered.len() - 1,
-        };
-        self.selected_index = Some(filtered[next]);
+    fn clear_queue(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.send_command(Command::Clear, cx);
+    }
+
+    fn dismiss_error(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.last_error = None;
+        cx.notify();
     }
 
     fn select_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -368,6 +434,7 @@ impl PlayerWindow {
         self.filter_input
             .update(cx, |input, cx| input.clear(window, cx));
         self.filter_query.clear();
+        self.filter_cache.set_query("");
         self.ensure_selection_visible();
         window.focus(&self.queue_focus, cx);
         cx.notify();
@@ -377,14 +444,17 @@ impl PlayerWindow {
         cx.quit();
     }
 
-    fn update_window_title(&self, window: &mut Window) {
+    fn update_window_title(&mut self, window: &mut Window) {
         let title = self
             .snapshot
             .as_ref()
             .and_then(snapshot_display_name)
             .map(|track| format!("reer — {track}"))
             .unwrap_or_else(|| "reer".to_string());
-        window.set_window_title(&title);
+        if self.last_window_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.last_window_title = Some(title);
+        }
     }
 }
 
@@ -442,9 +512,9 @@ impl Render for PlayerWindow {
 
         let drop_entity = entity.clone();
         let count_label = if self.filter_query.trim().is_empty() {
-            format!("{} треков", self.queue.len())
+            format!("Queue ({})", self.queue.len())
         } else {
-            format!("{} из {}", filtered.len(), self.queue.len())
+            format!("Queue ({} / {})", filtered.len(), self.queue.len())
         };
 
         let mut root = div()
@@ -492,26 +562,40 @@ impl Render for PlayerWindow {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(div().text_color(palette.accent).child(text!("Очередь")))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.muted_text)
-                                    .child(text!(count_label)),
-                            ),
+                            .child(div().text_color(palette.accent).child(text!(count_label))),
                     )
                     .child(
                         div()
-                            .id("add-button")
-                            .px_3()
-                            .py_1()
-                            .rounded(px(4.0))
-                            .bg(palette.surface)
-                            .text_color(palette.accent)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(palette.bg))
-                            .child(text!("Add..."))
-                            .on_click(cx.listener(Self::open_add_dialog)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("clear-button")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(palette.surface)
+                                    .text_color(palette.muted_text)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(palette.bg))
+                                    .child(text!("Clear"))
+                                    .on_click(cx.listener(Self::clear_queue)),
+                            )
+                            .child(
+                                div()
+                                    .id("add-button")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(4.0))
+                                    .bg(palette.surface)
+                                    .text_color(palette.accent)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(palette.bg))
+                                    .child(text!("Add..."))
+                                    .on_click(cx.listener(Self::open_add_dialog)),
+                            ),
                     ),
             )
             .when(filter_visible, |this| {
@@ -528,7 +612,22 @@ impl Render for PlayerWindow {
                     .rounded(px(4.0))
                     .bg(palette.surface)
                     .text_color(palette.error)
-                    .child(text!(error.clone())),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(div().min_w_0().text_ellipsis().child(text!(error.clone())))
+                    .child(
+                        div()
+                            .id("dismiss-error")
+                            .px_2()
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(palette.bg))
+                            .child(text!("✕"))
+                            .on_click(cx.listener(Self::dismiss_error)),
+                    ),
             );
         }
 
@@ -538,6 +637,7 @@ impl Render for PlayerWindow {
             self.selected_index,
             self.snapshot.as_ref().and_then(|snapshot| snapshot.index),
             self.queue_focus.clone(),
+            self.queue_scroll.clone(),
             on_select,
             on_play,
             on_remove,
@@ -584,18 +684,14 @@ fn main() {
             ),
             KeyBinding::new("home", filter_actions::Home, Some("FilterInput")),
             KeyBinding::new("end", filter_actions::End, Some("FilterInput")),
-            KeyBinding::new(
-                "ctrl-a",
-                filter_actions::SelectAll,
-                Some("FilterInput"),
-            ),
+            KeyBinding::new("ctrl-a", filter_actions::SelectAll, Some("FilterInput")),
             KeyBinding::new("ctrl-v", filter_actions::Paste, Some("FilterInput")),
             KeyBinding::new("ctrl-c", filter_actions::Copy, Some("FilterInput")),
             KeyBinding::new("ctrl-x", filter_actions::Cut, Some("FilterInput")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(800.0), px(560.0)), cx);
-        cx.open_window(
+        if let Err(err) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
@@ -607,8 +703,10 @@ fn main() {
                 view.update(cx, |view, cx| view.refresh_queue(cx));
                 view
             },
-        )
-        .expect("failed to open the player window");
+        ) {
+            eprintln!("error: failed to open the player window: {err}");
+            process::exit(1);
+        }
 
         cx.activate(true);
     });
