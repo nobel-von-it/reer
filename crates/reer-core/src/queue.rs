@@ -35,6 +35,7 @@ pub struct Queue {
     current: Option<usize>,
     state: PlaybackState,
     volume: u8,
+    version: u64,
 }
 
 impl Default for Queue {
@@ -54,7 +55,14 @@ impl Queue {
             current: None,
             state: PlaybackState::Stopped,
             volume: Self::DEFAULT_VOLUME,
+            version: 0,
         }
+    }
+
+    /// Structural version of the queue contents/order. Incremented only by
+    /// `add`/`insert`/`remove`/`clear`/`shuffle`, never by selection or volume.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn tracks(&self) -> &[PathBuf] {
@@ -108,6 +116,7 @@ impl Queue {
     pub fn add(&mut self, path: PathBuf) -> usize {
         let idx = self.tracks.len();
         self.tracks.push(path);
+        self.version = self.version.wrapping_add(1);
         idx
     }
 
@@ -120,6 +129,7 @@ impl Queue {
             });
         }
         self.tracks.insert(index, path);
+        self.version = self.version.wrapping_add(1);
         if let Some(cur) = self.current
             && index <= cur
         {
@@ -138,6 +148,7 @@ impl Queue {
         }
 
         let removed_path = self.tracks.remove(index);
+        self.version = self.version.wrapping_add(1);
         let was_current = self.current == Some(index);
 
         self.current = match self.current {
@@ -166,6 +177,7 @@ impl Queue {
         self.tracks.clear();
         self.current = None;
         self.state = PlaybackState::Stopped;
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Selects a specific track index to play.
@@ -226,6 +238,7 @@ impl Queue {
         if self.tracks.len() <= 1 {
             return;
         }
+        self.version = self.version.wrapping_add(1);
         if state == 0 {
             state = 0x9E37_79B9_7F4A_7C15;
         }
@@ -277,6 +290,48 @@ mod tests {
         q.add(p("a.mp3"));
         let err = q.insert(2, p("b.mp3")).unwrap_err();
         assert!(matches!(err, Error::IndexOutOfBounds { index: 2, len: 1 }));
+    }
+
+    #[test]
+    fn insert_before_at_and_after_current_shifts_correctly() {
+        let mut q = Queue::new();
+        for name in ["b.mp3", "d.mp3"] {
+            q.add(p(name));
+        }
+        q.select(0).unwrap();
+        // After current: current stays.
+        q.insert(2, p("e.mp3")).unwrap();
+        assert_eq!(q.current_index(), Some(0));
+        // At current: current shifts right.
+        q.insert(0, p("a.mp3")).unwrap();
+        assert_eq!(q.current_index(), Some(1));
+        // Before current: current shifts right too.
+        q.insert(0, p("zero.mp3")).unwrap();
+        assert_eq!(q.current_index(), Some(2));
+        assert_eq!(
+            q.tracks(),
+            &[
+                p("zero.mp3"),
+                p("a.mp3"),
+                p("b.mp3"),
+                p("d.mp3"),
+                p("e.mp3")
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_after_current_keeps_current() {
+        let mut q = Queue::new();
+        for name in ["a.mp3", "b.mp3", "c.mp3"] {
+            q.add(p(name));
+        }
+        q.select(0).unwrap();
+        q.set_state(PlaybackState::Playing);
+        let outcome = q.remove(2).unwrap();
+        assert!(!outcome.was_current);
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.state(), PlaybackState::Playing);
     }
 
     #[test]
@@ -347,6 +402,46 @@ mod tests {
         q.shuffle_with_seed(42);
         assert_eq!(q.len(), 8);
         assert_eq!(q.current_track().cloned(), active);
+    }
+
+    #[test]
+    fn shuffle_with_same_seed_is_deterministic() {
+        let mut a = Queue::new();
+        let mut b = Queue::new();
+        for i in 0..10 {
+            a.add(p(&format!("{i}.mp3")));
+            b.add(p(&format!("{i}.mp3")));
+        }
+        a.shuffle_with_seed(12345);
+        b.shuffle_with_seed(12345);
+        assert_eq!(a.tracks(), b.tracks());
+    }
+
+    #[test]
+    fn queue_version_increments_only_on_structural_mutations() {
+        let mut q = Queue::new();
+        assert_eq!(q.version(), 0);
+
+        q.add(p("a.mp3"));
+        assert_eq!(q.version(), 1);
+        q.insert(1, p("b.mp3")).unwrap();
+        assert_eq!(q.version(), 2);
+        q.shuffle_with_seed(42);
+        assert_eq!(q.version(), 3);
+        q.remove(0).unwrap();
+        assert_eq!(q.version(), 4);
+
+        // Selection/volume/state changes are not structural mutations.
+        q.select(0).unwrap();
+        q.advance_next().unwrap();
+        q.move_prev().unwrap();
+        q.set_volume(10);
+        q.volume_up(5);
+        q.volume_down(5);
+        assert_eq!(q.version(), 4);
+
+        q.clear();
+        assert_eq!(q.version(), 5);
     }
 
     #[test]

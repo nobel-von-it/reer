@@ -305,8 +305,26 @@ mod tests {
         assert!(Command::parse("").is_err());
         assert!(Command::parse("unknown").is_err());
         assert!(Command::parse("play abc").is_err());
+        assert!(Command::parse("play -1").is_err());
+        assert!(Command::parse("rm -2").is_err());
         assert!(Command::parse("insert 0").is_err());
         assert!(Command::parse("stop extra").is_err());
+    }
+
+    #[test]
+    fn volume_is_clamped_in_the_engine_and_parsed_as_u8() {
+        assert_eq!(Command::parse("vol 101").unwrap(), Command::SetVolume(101));
+        assert!(Command::parse("vol 999").is_err());
+    }
+
+    #[test]
+    fn is_mutating_is_false_only_for_read_commands() {
+        for raw in ["list", "status", "subscribe", "ping"] {
+            assert!(!Command::parse(raw).unwrap().is_mutating(), "{raw}");
+        }
+        for raw in ["play", "stop", "vol 50", "add /a.mp3", "rm 0", "shutdown"] {
+            assert!(Command::parse(raw).unwrap().is_mutating(), "{raw}");
+        }
     }
 
     #[test]
