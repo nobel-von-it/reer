@@ -1,6 +1,6 @@
 pkgname=reer
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 arch=('x86_64')
 depends=('libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxi' 'libxrandr' 'libxinerama' 'libxrender' 'libxfixes' 'libxext' 'fontconfig' 'freetype2' 'cairo' 'dbus' 'libdrm' 'mesa' 'libinput' 'systemd-libs' 'alsa-lib' 'libpulse')
 makedepends=('cargo' 'pkgconf' 'libpulse')
@@ -16,9 +16,12 @@ build() {
 
 package() {
   cd "$startdir/.."
-  install -Dm755 "target/release/reerd"   "$pkgdir/usr/bin/reerd"
-  install -Dm755 "target/release/reer"     "$pkgdir/usr/bin/reer"
-  install -Dm755 "target/release/reer-gui" "$pkgdir/usr/bin/reer-gui"
+  local target_dir
+  target_dir="${CARGO_TARGET_DIR:-$(cargo metadata --format-version=1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)}"
+  target_dir="${target_dir:-target}"
+  install -Dm755 "$target_dir/release/reerd"   "$pkgdir/usr/bin/reerd"
+  install -Dm755 "$target_dir/release/reer"     "$pkgdir/usr/bin/reer"
+  install -Dm755 "$target_dir/release/reer-gui" "$pkgdir/usr/bin/reer-gui"
   install -Dm644 "packaging/reerd.service" "$pkgdir/usr/lib/systemd/user/reerd.service"
   install -Dm644 "assets/icon.png"         "$pkgdir/usr/share/icons/hicolor/256x256/apps/reer.png"
   install -Dm644 "packaging/reer-gui.desktop" "$pkgdir/usr/share/applications/reer-gui.desktop"
