@@ -17,7 +17,10 @@ pub fn render_waybar_json(snap: &StatusSnapshot, max_len: usize) -> String {
         PlaybackState::Stopped => "󰓛",
     };
 
-    let display_name = snap.track.as_deref().map(track_display_name);
+    let display_name = {
+        let name = display_track_name(snap);
+        (!name.is_empty()).then_some(name)
+    };
     let text = match (snap.state, display_name) {
         (PlaybackState::Stopped, None) => format!("{icon} idle"),
         (PlaybackState::Stopped, Some(name)) => {
@@ -76,18 +79,31 @@ pub fn run_stream(socket: &Path, max_len: usize) -> io::Result<()> {
     let mut was_offline = false;
 
     loop {
+        let mut write_failed = false;
         let res = client::subscribe(socket, |line| {
             was_offline = false;
-            if let Some(snap) = StatusSnapshot::from_wire(line) {
-                let _ = writeln!(out, "{}", render_waybar_json(&snap, max_len));
-                let _ = out.flush();
+            if let Some(snap) = StatusSnapshot::from_wire(line)
+                && writeln!(out, "{}", render_waybar_json(&snap, max_len))
+                    .and_then(|()| out.flush())
+                    .is_err()
+            {
+                write_failed = true;
             }
         });
 
+        // Downstream (e.g. Waybar) closed the pipe: exit cleanly with code 0
+        // instead of spinning forever.
+        if write_failed {
+            return Ok(());
+        }
+
         if res.is_err() || !was_offline {
             if !was_offline {
-                writeln!(out, "{}", offline_json())?;
-                out.flush()?;
+                match writeln!(out, "{}", offline_json()).and_then(|()| out.flush()) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+                    Err(err) => return Err(err),
+                }
                 was_offline = true;
             }
             thread::sleep(Duration::from_secs(1));
@@ -129,6 +145,20 @@ pub fn config_snippet() -> &'static str {
     color: @grey;
 }
 "#
+}
+
+/// `Artist — Title` when tags are present, otherwise the file stem.
+fn display_track_name(snap: &StatusSnapshot) -> String {
+    match (snap.artist.as_deref(), snap.title.as_deref()) {
+        (Some(artist), Some(title)) => format!("{artist} — {title}"),
+        (Some(artist), None) => artist.to_string(),
+        (None, Some(title)) => title.to_string(),
+        (None, None) => snap
+            .track
+            .as_deref()
+            .map(track_display_name)
+            .unwrap_or_default(),
+    }
 }
 
 fn track_display_name(raw_path: &str) -> String {
@@ -190,6 +220,7 @@ mod tests {
             duration_ms: None,
             title: None,
             artist: None,
+            queue_version: None,
         };
 
         let json = render_waybar_json(&snap, 12);
@@ -197,6 +228,24 @@ mod tests {
         assert!(json.contains("\"percentage\":85"));
         assert!(json.contains("󰎈 02 \\\"Quoted\\\"…"));
         assert!(json.contains("state: playing (2/4)\\n"));
+    }
+
+    #[test]
+    fn renders_tags_over_filename() {
+        let snap = StatusSnapshot {
+            state: PlaybackState::Playing,
+            volume: 50,
+            index: Some(0),
+            total: 1,
+            track: Some("/music/file-stem.flac".into()),
+            elapsed_ms: None,
+            duration_ms: None,
+            title: Some("A Song".into()),
+            artist: Some("The Artist".into()),
+            queue_version: None,
+        };
+        let json = render_waybar_json(&snap, 32);
+        assert!(json.contains("The Artist — A Song"), "{json}");
     }
 
     #[test]
@@ -211,6 +260,7 @@ mod tests {
             duration_ms: None,
             title: None,
             artist: None,
+            queue_version: None,
         };
         let json = render_waybar_json(&snap, DEFAULT_MAX_LEN);
         assert!(json.contains("\"text\":\"󰓛 idle\""));
